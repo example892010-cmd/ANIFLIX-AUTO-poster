@@ -34,6 +34,7 @@ class Bot(Client):
     async def start(self, *args, **kwargs):
         # Restore the separately logged-in personal account, if one was saved.
         # Failure must not prevent the existing control bot from starting.
+        personal_account_manager.bot_client = self
         try:
             self.personal_client = await personal_account_manager.restore()
         except Exception:
@@ -42,10 +43,6 @@ class Bot(Client):
 
         try:
             await super().start(*args, **kwargs)
-            # Attach the bot client to the personal user session after both
-            # clients are online. This also covers sessions restored at startup.
-            personal_account_manager.set_bot_client(self)
-            self.personal_client = personal_account_manager.client
         except Exception:
             try:
                 await personal_account_manager.stop()

@@ -9,6 +9,7 @@ from helper.personal_task3 import (
     handle_rename_bot_message,
     parse_progress_payload,
 )
+from helper.task3_batches import build_saved_batch_document, title_match_key
 
 
 PROGRESS_SAMPLE = """⚡ Anime Post Progress  ⠋  [3m 35s]
@@ -80,6 +81,11 @@ class FakeCollection:
 
 class FakeDatabase:
     def __init__(self):
+        preset_names = {
+            "480p": "Example Anime S01 Ep01 [480p].mkv",
+            "720p": "Example Anime S01 Ep01 [720p].mkv",
+            "1080p": "Example Anime S01 Ep01 [1080p].mkv",
+        }
         self.collections = {
             "anime_autopost_settings": FakeCollection({
                 "_id": "primary",
@@ -88,6 +94,11 @@ class FakeDatabase:
                 "rename_format": "{title} S{season} Ep{episode} [{quality}].mkv",
             }),
             "anime_autopost_task3_state": FakeCollection(),
+            "anime_autopost_saved_batches": FakeCollection({
+                "_id": "1:batch1", "user_id": 1, "batch_number": 1,
+                "title": "Example Anime", "title_key": "example anime",
+                "season": "01", "episode": "01", "filenames": preset_names,
+            }),
             "anime_routes": FakeCollection(),
             "ongoing_channel_settings": FakeCollection({"_id": "global", "channels": []}),
         }
@@ -343,7 +354,7 @@ def test_personal_handler_registration_is_idempotent(monkeypatch):
     assert task3.install_personal_task3_handlers(client) is True
     assert task3.install_personal_task3_handlers(client) is False
     assert len(client.handlers) == 3
-    assert all(group == 50 for _handler, group in client.handlers)
+    assert all(group == 49 for _handler, group in client.handlers)
 
 
 def test_task3_clicks_document_when_rename_bot_edits_prompt_message(monkeypatch):
@@ -433,14 +444,23 @@ def test_task3_forwards_sequentially_clicks_document_and_collects_outputs(monkey
         assert state["phase"] == "waiting_outputs"
         assert state["selected_count"] == 3
 
-        for index, quality in enumerate(("480p", "720p", "1080p"), start=1):
+        # The first two outputs are only collected. No output is forwarded
+        # until the third exact saved filename has also arrived.
+        for index, quality in enumerate(("480p", "720p"), start=1):
             output_name = f"Example Anime S01 Ep01 [{quality}].mkv"
             await handle_rename_bot_message(client, FakeOutput(output_name, 300 + index))
 
         state = await task3._get_state()
+        assert state["phase"] == "waiting_outputs"
+        assert len(client.forwarded) == 3  # Only the three original files so far.
+
+        output_name = "Example Anime S01 Ep01 [1080p].mkv"
+        await handle_rename_bot_message(client, FakeOutput(output_name, 303))
+
+        state = await task3._get_state()
         assert state["phase"] == "complete"
         assert len(state["outputs_forwarded"]) == 3
-        # 3 original inputs + 3 completed outputs were forwarded by the user account.
+        # All three originals, then all three completed outputs, were forwarded.
         assert len(client.forwarded) == 6
 
     asyncio.run(workflow())
@@ -497,7 +517,7 @@ def test_cancel_current_task_marks_state_cancelled_and_updates_posts(monkeypatch
         source = SimpleNamespace(
             id=99,
             chat=SimpleNamespace(id=-100777),
-            document=SimpleNamespace(file_name="Example Anime S01E02 480p.mkv"),
+            document=SimpleNamespace(file_name="Example Anime S01E01 480p.mkv"),
             video=None,
             audio=None,
             animation=None,
@@ -509,6 +529,76 @@ def test_cancel_current_task_marks_state_cancelled_and_updates_posts(monkeypatch
         assert len(client.forwarded) == 1
 
     asyncio.run(check())
+
+
+def test_saved_batch_validation_keeps_exact_filenames_and_quality_map():
+    names = [
+        "@ANIFLIXANIMETAMIL -Blue Box S02 E12 [480p] [ Tamil ].mkv",
+        "@ANIFLIXANIMETAMIL -Blue Box S02 E12 [720p] [ Tamil ].mkv",
+        "@ANIFLIXANIMETAMIL -Blue Box S02 E12 [1080p] [ Tamil ].mkv",
+    ]
+    saved = build_saved_batch_document(1, 999, names)
+    assert saved["title_key"] == "blue box"
+    assert saved["filenames"]["480p"] == names[0]
+    assert saved["filenames"]["720p"] == names[1]
+    assert saved["filenames"]["1080p"] == names[2]
+    assert saved["filename_order"] == names
+
+
+def test_saved_batch_rejects_wrong_quality_order_and_mixed_anime():
+    import pytest
+
+    good = [
+        "Blue Box S02 E12 [480p].mkv",
+        "Blue Box S02 E12 [720p].mkv",
+        "Blue Box S02 E12 [1080p].mkv",
+    ]
+    with pytest.raises(ValueError, match="480p first"):
+        build_saved_batch_document(1, 999, [good[1], good[0], good[2]])
+    with pytest.raises(ValueError, match="same anime title"):
+        build_saved_batch_document(1, 999, [good[0], "Naruto S02 E12 [720p].mkv", good[2]])
+
+
+def test_task3_uses_quality_filename_even_when_upload_order_is_different(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    # The preset filenames need valid quality markers for the parser/output
+    # matcher; keep distinctive but still exact quality labels.
+    names = {
+        "480p": "@ANIFLIX - Example Anime S01 Ep01 [480p] [exact 480].mkv",
+        "720p": "@ANIFLIX - Example Anime S01 Ep01 [720p] [exact 720].mkv",
+        "1080p": "@ANIFLIX - Example Anime S01 Ep01 [1080p] [exact 1080].mkv",
+    }
+    database.collections["anime_autopost_saved_batches"].document["filenames"] = names
+    database.collections["anime_autopost_saved_batches"].documents = [
+        database.collections["anime_autopost_saved_batches"].document
+    ]
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    client = FakeClient()
+
+    def source_message(message_id, quality):
+        return SimpleNamespace(
+            id=message_id,
+            chat=SimpleNamespace(id=-100777),
+            document=SimpleNamespace(file_name=f"Example Anime S01E01 {quality}.mkv"),
+            video=None, audio=None, animation=None,
+            caption=None,
+        )
+
+    async def workflow():
+        await task3.handle_anime_file(client, source_message(1, "720p"))
+        state = await task3._get_state()
+        assert state["items"][0]["quality"] == "720p"
+        assert state["items"][0]["generated_filename"] == names["720p"]
+
+        await task3.handle_anime_file(client, source_message(2, "480p"))
+        await task3.handle_anime_file(client, source_message(3, "1080p"))
+        prompt = FakePrompt("Example Anime S01E01 720p.mkv", 501)
+        await task3.handle_rename_bot_message(client, prompt)
+        assert prompt.replies[0][0] == names["720p"]
+
+    asyncio.run(workflow())
 
 
 def test_real_progress_update_edits_all_global_and_matching_anime_channels(monkeypatch):
@@ -574,25 +664,29 @@ def test_canceltask_command_is_registered_and_runs_from_private_bot_chat(monkeyp
 
         @staticmethod
         def command(name):
-            assert name == "canceltask"
+            assert name == ["canceltask"]
             return DummyFilter()
 
     class DummyClient:
         @classmethod
-        def on_message(cls, filter_value):
+        def on_message(cls, filter_value, group=0):
             return lambda callback: callback
+
+    class DummyStopPropagation(Exception):
+        pass
 
     fake_pyrogram = types.ModuleType("pyrogram")
     fake_pyrogram.Client = DummyClient
     fake_pyrogram.filters = DummyFilters
+    fake_pyrogram.StopPropagation = DummyStopPropagation
     monkeypatch.setitem(sys.modules, "pyrogram", fake_pyrogram)
-    sys.modules.pop("plugins.task3_control", None)
-    control = importlib.import_module("plugins.task3_control")
+    sys.modules.pop("plugins.task3_commands", None)
+    control = importlib.import_module("plugins.task3_commands")
 
     calls = []
 
-    async def fake_cancel(client):
-        calls.append(client)
+    async def fake_cancel(bot_client=None):
+        calls.append(bot_client)
         return {"cancelled": True, "title": "Example Anime", "progress_posts": 1}
 
     monkeypatch.setattr(control, "is_admin_user", lambda user: True)
@@ -610,13 +704,15 @@ def test_canceltask_command_is_registered_and_runs_from_private_bot_chat(monkeyp
     async def check():
         client = SimpleNamespace()
         message = FakeMessage()
-        await control.cancel_anime_autopost_task(client, message)
+        try:
+            await control.cancel_task3(client, message)
+        except DummyStopPropagation:
+            pass
         assert calls == [client]
-        assert "cancelled successfully" in message.replies[0]
-        assert "start a new task" in message.replies[0]
+        assert "Task 3 cancelled" in message.replies[0]
 
     asyncio.run(check())
-    sys.modules.pop("plugins.task3_control", None)
+    sys.modules.pop("plugins.task3_commands", None)
 
 
 def test_first_uploaded_file_creates_progress_posts_immediately(monkeypatch):
@@ -728,3 +824,80 @@ def test_task3_accepts_third_resolution_uploaded_after_second_document_selection
         assert client.sent == [(-100777, "/getlinkauto")]
 
     asyncio.run(workflow())
+
+
+def test_task3_matches_source_title_to_the_correct_saved_batch_across_all_five(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    blue_box = {
+        "_id": "999:batch1", "user_id": 999, "batch_number": 1,
+        "title": "Blue Box", "title_key": "blue box", "season": "02", "episode": "12",
+        "filenames": {
+            "480p": "@ANIFLIXANIMETAMIL -Blue Box S02 E12 [480p] [ Tamil ].mkv",
+            "720p": "@ANIFLIXANIMETAMIL -Blue Box S02 E12 [720p] [ Tamil ].mkv",
+            "1080p": "@ANIFLIXANIMETAMIL -Blue Box S02 E12 [1080p] [ Tamil ].mkv",
+        },
+    }
+    naruto = {
+        "_id": "999:batch2", "user_id": 999, "batch_number": 2,
+        "title": "Naruto Shippuden", "title_key": "naruto shippuden", "season": "19", "episode": "408",
+        "filenames": {
+            "480p": "@ANIFLIXANIMETAMIL -Naruto Shippuden S19 Ep408 [480p] [ Tamil ].mkv",
+            "720p": "@ANIFLIXANIMETAMIL -Naruto Shippuden S19 Ep408 [720p] [ Tamil ].mkv",
+            "1080p": "@ANIFLIXANIMETAMIL -Naruto Shippuden S19 Ep408 [1080p] [ Tamil ].mkv",
+        },
+    }
+    database.collections["anime_autopost_saved_batches"].documents = [blue_box, naruto]
+    monkeypatch.setattr(task3, "_database", lambda: database)
+
+    source = SimpleNamespace(
+        id=408,
+        chat=SimpleNamespace(id=-100777),
+        caption=None,
+        document=SimpleNamespace(
+            file_name="Naruto Shippuden Tamil - S19E408 [Tamil] 720p @Toonworld4all_Tamil.mkv"
+        ),
+        video=None, audio=None, animation=None,
+    )
+
+    async def check():
+        item = task3._item_for_message(source)
+        matched = await task3._find_matching_saved_batch(item)
+        assert matched["batch_number"] == 2
+        assert matched["title"] == "Naruto Shippuden"
+        assert matched["filenames"]["720p"] == naruto["filenames"]["720p"]
+
+    asyncio.run(check())
+
+
+def test_task3_rejects_video_as_completed_output_even_when_filename_matches(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    client = FakeClient()
+
+    async def check():
+        state = {
+            "_id": "primary", "task_id": "output-doc-only", "phase": "waiting_outputs",
+            "items": [
+                {"quality": quality, "generated_filename": f"Example Anime S01 Ep01 [{quality}].mkv", "output_message_id": None}
+                for quality in task3.QUALITY_ORDER
+            ],
+            "seen_output_message_ids": [],
+        }
+        await task3._save_state(state)
+        video_message = SimpleNamespace(
+            id=700, chat=SimpleNamespace(id=555), from_user=SimpleNamespace(id=555),
+            document=None,
+            video=SimpleNamespace(file_name="Example Anime S01 Ep01 [480p].mkv"),
+            audio=None, animation=None,
+        )
+        handled = await task3._handle_output_document(client, video_message, state)
+        saved = await task3._get_state()
+        assert handled is False
+        assert not any(item.get("output_message_id") for item in saved["items"])
+        assert client.forwarded == []
+
+    asyncio.run(check())

@@ -21,12 +21,14 @@ from typing import Any, Optional
 
 from helper.file_names import normalize_anime_title
 from helper.personal_task2 import extract_old_filename_prompt, _media_filename, _same_filename
-from helper.task2_filename import parse_task2_filename, render_task2_filename
+from helper.task2_filename import parse_task2_filename
+from helper.task3_batches import title_match_key
 
 logger = logging.getLogger(__name__)
 
 SETTINGS_COLLECTION = "anime_autopost_settings"
 STATE_COLLECTION = "anime_autopost_task3_state"
+PRESETS_COLLECTION = "anime_autopost_saved_batches"
 STATE_ID = "primary"
 QUALITY_ORDER = ("480p", "720p", "1080p")
 MAX_BATCH_FILES = 3
@@ -53,6 +55,10 @@ def _settings_collection():
 
 def _state_collection():
     return _database()[STATE_COLLECTION]
+
+
+def _presets_collection():
+    return _database()[PRESETS_COLLECTION]
 
 
 def _text_of(message) -> str:
@@ -133,6 +139,7 @@ def _item_for_message(message) -> Optional[dict[str, Any]]:
         "season": fields.get("season") or "XX",
         "episode": fields.get("episode") or "XX",
         "batch_identity": identity,
+        "parsed_fields": fields,
         "generated_filename": None,
         "document_selected": False,
         "output_message_id": None,
@@ -338,7 +345,7 @@ async def _forward_source_item(client, state: dict[str, Any], index: int) -> boo
 
 
 async def handle_anime_file(client, message) -> None:
-    """Queue up to three matching resolution files and forward them sequentially."""
+    """Find a saved anime preset, then queue quality-matched files sequentially."""
     try:
         settings = await _settings_collection().find_one({"_id": "primary"})
         if not settings:
@@ -354,6 +361,32 @@ async def handle_anime_file(client, message) -> None:
         if not item:
             return
 
+        preset = await _find_matching_saved_batch(item)
+        if not preset:
+            logger.info(
+                "Task 3 found no unique saved batch preset for source file %s; leaving it to Task 2",
+                item.get("source_filename"),
+            )
+            return
+        quality_filename = str((preset.get("filenames") or {}).get(item["quality"]) or "")
+        if not quality_filename:
+            logger.error(
+                "Task 3 Batch %s has no saved %s filename; source file was not forwarded",
+                preset.get("batch_number"), item["quality"],
+            )
+            return
+        item["generated_filename"] = quality_filename
+        item["saved_batch_id"] = str(preset.get("_id") or "")
+        item["batch_number"] = int(preset.get("batch_number", 0) or 0)
+        item["title"] = str(preset.get("title") or item.get("title") or "Anime")
+        item["season"] = str(preset.get("season") or item.get("season") or "XX")
+        item["episode"] = str(preset.get("episode") or item.get("episode") or "XX")
+        item["batch_identity"] = [
+            str(preset.get("title_key") or title_match_key(item["title"])),
+            item["season"],
+            item["episode"],
+        ]
+
         dispatch = None
         async with _QUEUE_LOCK:
             state = await _get_state()
@@ -361,6 +394,13 @@ async def handle_anime_file(client, message) -> None:
             if state and phase == "waiting_outputs":
                 logger.info("Task 3 ignored a new source upload while waiting for Rename Bot outputs")
                 return
+            if state and phase not in {None, "complete", "idle", "cancelled"}:
+                if str(state.get("saved_batch_id") or "") != str(preset.get("_id") or ""):
+                    logger.warning(
+                        "Task 3 ignored source file from Batch %s while Batch %s is active",
+                        preset.get("batch_number"), state.get("batch_number"),
+                    )
+                    return
             if state and phase == "complete":
                 completed_names = {str(value).casefold() for value in state.get("completed_output_filenames", [])}
                 if item["source_filename"].casefold() in completed_names:
@@ -373,6 +413,9 @@ async def handle_anime_file(client, message) -> None:
                     "phase": "sending_file",
                     "source_chat_id": int(source_chat_id),
                     "rename_bot_id": int(rename_bot_id),
+                    "saved_batch_id": str(preset.get("_id") or ""),
+                    "batch_number": int(preset.get("batch_number", 0) or 0),
+                    "saved_batch_title": str(preset.get("title") or item.get("title") or "Anime"),
                     "items": [item],
                     "current_index": 0,
                     "selected_count": 0,
@@ -382,7 +425,7 @@ async def handle_anime_file(client, message) -> None:
                     "progress_details": {},
                     "progress_posts": [],
                     "started_at": datetime.now(timezone.utc),
-                    "batch_identity": list(_file_identity(item["source_filename"])),
+                    "batch_identity": list(item["batch_identity"]),
                 }
                 await _save_state(state)
                 dispatch = 0
@@ -437,13 +480,11 @@ async def _handle_rename_prompt(client, message, settings, state) -> bool:
         logger.warning("Task 3 ignored prompt whose old filename does not match the active source file")
         return True
 
-    template = settings.get("rename_format")
-    if not template:
-        logger.error("Task 3 has no saved rename format; set it with /setrenameformat")
-        return True
-    new_filename = render_task2_filename(original_filename, template)
+    # Task 3 uses the exact filename saved for this anime batch and detected
+    # source quality. It must not regenerate, normalize, or alter the text.
+    new_filename = str(items[index].get("generated_filename") or "")
     if not new_filename:
-        logger.error("Task 3 rendered an empty filename")
+        logger.error("Task 3 has no exact saved filename for the active source quality")
         return True
 
     async with _QUEUE_LOCK:
@@ -557,6 +598,14 @@ async def _finish_document_selection(client, state, index: int) -> None:
     # once per resolution.
     if state["selected_count"] == 1:
         state = await _send_getlinkauto_once(client, state)
+        if not state.get("getlinkauto_sent"):
+            # Do not forward another source file until the required one-shot
+            # command has actually been accepted by Telegram.
+            state["phase"] = "getlinkauto_failed"
+            state["last_error"] = "getlinkauto_send_failed"
+            await _save_state(state)
+            logger.error("Task 3 paused because /getlinkauto was not confirmed as sent")
+            return
         items = list(state.get("items") or [])
 
     next_index = index + 1
@@ -643,6 +692,55 @@ def _route_titles_match(left: str, right: str) -> bool:
     if min(len(a), len(b)) < 10:
         return False
     return SequenceMatcher(None, a, b).ratio() >= 0.92
+
+
+async def _find_matching_saved_batch(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Find one unambiguous saved preset by anime title and episode identity."""
+    fields = item.get("parsed_fields") or parse_task2_filename(item.get("source_filename") or "")
+    incoming_title = str(fields.get("title") or item.get("title") or "")
+    incoming_key = title_match_key(incoming_title)
+    if not incoming_key:
+        return None
+
+    incoming_season = str(fields.get("season") or item.get("season") or "XX")
+    incoming_episode = str(fields.get("episode") or item.get("episode") or "XX")
+    matches: list[dict[str, Any]] = []
+    cursor = _presets_collection().find({})
+    if hasattr(cursor, "limit"):
+        cursor = cursor.limit(100)
+    async for preset in cursor:
+        saved_title = str(preset.get("title_key") or title_match_key(preset.get("title") or ""))
+        if not saved_title or not _route_titles_match(incoming_key, saved_title):
+            continue
+
+        saved_season = str(preset.get("season") or "XX")
+        saved_episode = str(preset.get("episode") or "XX")
+        if incoming_season != "XX" and saved_season != "XX" and incoming_season != saved_season:
+            continue
+        if incoming_episode != "XX" and saved_episode != "XX" and incoming_episode != saved_episode:
+            continue
+        filenames = preset.get("filenames") or {}
+        if not all(str(filenames.get(quality) or "") for quality in QUALITY_ORDER):
+            logger.warning("Task 3 ignored incomplete saved Batch %s preset", preset.get("batch_number"))
+            continue
+        matches.append(preset)
+
+    # Two batches with the same title/episode are ambiguous. Never guess which
+    # saved filename set should be used.
+    if len(matches) != 1:
+        if len(matches) > 1:
+            logger.error(
+                "Task 3 found multiple saved batch presets for %r S%s EP%s; refusing to guess",
+                incoming_title, incoming_season, incoming_episode,
+            )
+        return None
+    return matches[0]
+
+
+async def has_active_task() -> bool:
+    """Whether Task 3 currently owns the Rename Bot workflow."""
+    state = await _get_state()
+    return bool(state and state.get("phase") not in {None, "idle", "complete", "cancelled"})
 
 
 def _as_chat_target(value):
@@ -875,83 +973,142 @@ async def cancel_current_task(bot_client=None) -> dict[str, Any]:
     return {"cancelled": True, "title": title, "progress_posts": len(posts)}
 
 def _expected_output_item(state, filename: str):
+    """Return the saved-quality slot only for an exact expected output filename."""
     basename = Path(str(filename).replace("\\", "/")).name.casefold()
-    stem = Path(basename).stem
     for index, item in enumerate(state.get("items") or []):
-        if item.get("output_message_id") or item.get("pending_output_message_id"):
+        if item.get("output_message_id"):
             continue
         expected = str(item.get("generated_filename") or "")
         if not expected:
             continue
         expected_name = Path(expected.replace("\\", "/")).name.casefold()
-        if basename == expected_name or stem == Path(expected_name).stem.casefold():
+        if basename == expected_name:
             return index
     return None
 
 
+async def _forward_verified_outputs(client, task_id: str) -> None:
+    """Forward outputs only after all three exact renamed filenames are present."""
+    while True:
+        latest = await _get_state()
+        if not latest or latest.get("task_id") != task_id or latest.get("phase") != "forwarding_outputs":
+            return
+
+        items = list(latest.get("items") or [])
+        qualities = {str(item.get("quality") or "") for item in items}
+        all_verified = (
+            len(items) == MAX_BATCH_FILES
+            and qualities == set(QUALITY_ORDER)
+            and all(item.get("generated_filename") and item.get("output_message_id") for item in items)
+        )
+        if not all_verified:
+            latest["phase"] = "waiting_outputs"
+            latest["last_error"] = "output_verification_incomplete"
+            await _save_state(latest)
+            logger.error("Task 3 refused to forward outputs because all three renamed qualities were not verified")
+            return
+
+        next_index = next((i for i, item in enumerate(items) if not item.get("forwarded_to_source")), None)
+        if next_index is None:
+            latest["phase"] = "complete"
+            latest["completed_at"] = datetime.now(timezone.utc)
+            latest["completed_output_filenames"] = [item.get("generated_filename") for item in items]
+            await _save_state(latest)
+            logger.info("Task 3 verified and forwarded all three renamed quality files")
+            return
+
+        item = items[next_index]
+        try:
+            await client.forward_messages(
+                chat_id=int(latest["source_chat_id"]),
+                from_chat_id=int(latest["rename_bot_id"]),
+                message_ids=int(item["output_message_id"]),
+            )
+        except Exception as exc:
+            current = await _get_state()
+            if current and current.get("task_id") == task_id and current.get("phase") == "forwarding_outputs":
+                current["phase"] = "output_forward_failed"
+                current["last_error"] = type(exc).__name__
+                current["failed_output_filename"] = item.get("generated_filename")
+                await _save_state(current)
+            logger.exception("Task 3 could not forward verified output %s", item.get("generated_filename"))
+            return
+
+        # Re-read before committing so /canceltask can stop the remaining items.
+        current = await _get_state()
+        if not current or current.get("task_id") != task_id or current.get("phase") != "forwarding_outputs":
+            logger.info("Task 3 stopped output forwarding because the task was cancelled or replaced")
+            return
+        current_items = list(current.get("items") or [])
+        if next_index >= len(current_items):
+            return
+        current_items[next_index]["forwarded_to_source"] = True
+        current_items[next_index]["forwarded_to_source_at"] = datetime.now(timezone.utc)
+        current["items"] = current_items
+        forwarded = list(current.get("outputs_forwarded") or [])
+        forwarded.append(str(item.get("generated_filename") or ""))
+        current["outputs_forwarded"] = forwarded
+        await _save_state(current)
+
+
 async def _handle_output_document(client, message, state) -> bool:
-    if not state or state.get("phase") != "waiting_outputs":
+    if not state or state.get("phase") not in {"waiting_outputs", "forwarding_outputs", "output_forward_failed", "complete"}:
         return False
-    filename = _media_filename(message)
+    # Only completed Document outputs count. A video/audio message must never
+    # satisfy a saved output slot, even if its visible filename matches.
+    media_document = getattr(message, "document", None)
+    if media_document is None:
+        return False
+    filename = getattr(media_document, "file_name", None)
     if not filename:
         return False
+    filename = Path(str(filename).replace("\\", "/")).name
     index = _expected_output_item(state, filename)
     if index is None:
-        logger.info("Task 3 ignored Rename Bot media that did not match a generated output filename: %s", filename)
+        logger.info("Task 3 ignored Rename Bot media that did not match a saved output filename: %s", filename)
         return True
     if int(message.id) in {int(value) for value in state.get("seen_output_message_ids", [])}:
         return True
+
+    should_forward = False
     async with _QUEUE_LOCK:
         latest = await _get_state()
-        if not latest or latest.get("phase") != "waiting_outputs":
+        if not latest or latest.get("task_id") != state.get("task_id") or latest.get("phase") != "waiting_outputs":
             return True
         latest_items = list(latest.get("items") or [])
-        if index >= len(latest_items) or latest_items[index].get("output_message_id") or latest_items[index].get("pending_output_message_id"):
+        if index >= len(latest_items) or latest_items[index].get("output_message_id"):
             return True
-        latest_items[index]["pending_output_message_id"] = int(message.id)
+        # Record receipt only. Do not forward the file yet: all three renamed
+        # quality outputs must be present and verified first.
+        latest_items[index]["output_message_id"] = int(message.id)
+        latest_items[index]["output_filename"] = filename
+        latest_items[index]["output_received_at"] = datetime.now(timezone.utc)
         latest["items"] = latest_items
+        seen = list(latest.get("seen_output_message_ids") or [])
+        seen.append(int(message.id))
+        latest["seen_output_message_ids"] = seen
+
+        qualities = {str(item.get("quality") or "") for item in latest_items}
+        all_verified = (
+            len(latest_items) == MAX_BATCH_FILES
+            and qualities == set(QUALITY_ORDER)
+            and all(item.get("generated_filename") and item.get("output_message_id") for item in latest_items)
+        )
+        if all_verified:
+            latest["phase"] = "forwarding_outputs"
+            latest["outputs_verified_at"] = datetime.now(timezone.utc)
+            should_forward = True
         await _save_state(latest)
 
-    try:
-        await client.forward_messages(
-            chat_id=int(state["source_chat_id"]),
-            from_chat_id=int(state["rename_bot_id"]),
-            message_ids=int(message.id),
+    if should_forward:
+        await _forward_verified_outputs(client, str(state.get("task_id")))
+    else:
+        logger.info(
+            "Task 3 verified renamed output %s (%s/%s); waiting for every expected quality before forwarding",
+            filename,
+            sum(1 for item in (await _get_state() or {}).get("items", []) if item.get("output_message_id")),
+            MAX_BATCH_FILES,
         )
-    except Exception as exc:
-        async with _QUEUE_LOCK:
-            latest = await _get_state()
-            if latest and latest.get("phase") == "waiting_outputs":
-                latest_items = list(latest.get("items") or [])
-                if index < len(latest_items):
-                    latest_items[index].pop("pending_output_message_id", None)
-                    latest["items"] = latest_items
-                    await _save_state(latest)
-        logger.exception("Task 3 could not forward completed output %s (%s)", filename, type(exc).__name__)
-        return True
-
-    async with _QUEUE_LOCK:
-        latest = await _get_state()
-        if not latest or latest.get("phase") != "waiting_outputs":
-            return True
-        latest_items = list(latest.get("items") or [])
-        if index < len(latest_items) and int(latest_items[index].get("pending_output_message_id", -1)) == int(message.id):
-            latest_items[index].pop("pending_output_message_id", None)
-            latest_items[index]["output_message_id"] = int(message.id)
-            latest_items[index]["output_filename"] = filename
-            latest["items"] = latest_items
-            seen = list(latest.get("seen_output_message_ids") or [])
-            seen.append(int(message.id))
-            latest["seen_output_message_ids"] = seen
-            forwarded = list(latest.get("outputs_forwarded") or [])
-            forwarded.append(filename)
-            latest["outputs_forwarded"] = forwarded
-            if len(forwarded) >= len(latest_items) and len(latest_items) == MAX_BATCH_FILES:
-                latest["phase"] = "complete"
-                latest["completed_at"] = datetime.now(timezone.utc)
-                latest["completed_output_filenames"] = [item.get("generated_filename") for item in latest_items if item.get("generated_filename")]
-            await _save_state(latest)
-    logger.info("Task 3 forwarded completed renamed output %s to Anime File Channel", filename)
     return True
 
 
@@ -991,9 +1148,11 @@ def install_personal_task3_handlers(client) -> bool:
     from pyrogram import filters
     from pyrogram.handlers import MessageHandler, EditedMessageHandler
 
-    client.add_handler(MessageHandler(handle_anime_file, filters.channel), group=50)
-    client.add_handler(MessageHandler(handle_rename_bot_message, filters.private), group=50)
-    client.add_handler(EditedMessageHandler(handle_rename_bot_message, filters.private), group=50)
+    # Run before Task 2's group-50 handlers. Task 2 checks this active state and
+    # stands aside when a saved Task 3 batch owns the source/Rename Bot flow.
+    client.add_handler(MessageHandler(handle_anime_file, filters.channel), group=49)
+    client.add_handler(MessageHandler(handle_rename_bot_message, filters.private), group=49)
+    client.add_handler(EditedMessageHandler(handle_rename_bot_message, filters.private), group=49)
     client._aniflix_task3_handlers_installed = True
     logger.info("Task 3 personal-account handlers installed")
     return True

@@ -68,6 +68,17 @@ def _same_filename(left: str, right: str) -> bool:
     ).name.casefold()
 
 
+async def _task3_owns_workflow() -> bool:
+    """Avoid sending the same source or Rename Bot prompt through Task 2."""
+    try:
+        from helper.personal_task3 import has_active_task
+
+        return await has_active_task()
+    except Exception:
+        logger.exception("Could not inspect Task 3 state before Task 2 handling")
+        return False
+
+
 async def handle_anime_file(client, message) -> None:
     """Forward exactly one new file message if Task 2 is currently idle."""
     try:
@@ -79,6 +90,10 @@ async def handle_anime_file(client, message) -> None:
         if not source_chat_id or not rename_bot_id:
             return
         if int(getattr(message.chat, "id", 0)) != int(source_chat_id):
+            return
+
+        if await _task3_owns_workflow():
+            logger.info("Task 2 stood aside because Task 3 owns the configured Anime File Channel workflow")
             return
 
         source_filename = _media_filename(message)
@@ -155,6 +170,10 @@ async def handle_rename_prompt(client, message) -> None:
         sender = getattr(message, "from_user", None)
         sender_id = getattr(sender, "id", None)
         if chat_id != int(rename_bot_id) or sender_id != int(rename_bot_id):
+            return
+
+        if await _task3_owns_workflow():
+            logger.info("Task 2 stood aside because Task 3 owns the active Rename Bot prompt")
             return
 
         prompt_text = getattr(message, "text", None) or getattr(message, "caption", None) or ""

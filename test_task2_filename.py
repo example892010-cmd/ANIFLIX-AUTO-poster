@@ -32,7 +32,7 @@ class TestTask2Filename(unittest.TestCase):
             ),
             (
                 "Jujutsu Kaisen - Season 2 Episode 14 - 1080p.mp4",
-                "@ANIFLIXANIMETAMIL - Jujutsu Kaisen S2 Ep14 [1080p] [Tamil].mp4",
+                "@ANIFLIXANIMETAMIL - Jujutsu Kaisen S2 Ep14 [1080p] [Tamil].mkv",
             ),
         ]
         for src, expected in cases:

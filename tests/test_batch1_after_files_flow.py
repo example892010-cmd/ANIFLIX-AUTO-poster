@@ -53,9 +53,11 @@ class Batch1AfterFilesFlowTests(unittest.TestCase):
         cls.publisher_source = PUBLISHER.read_text(encoding="utf-8")
         cls.ongoing_source = ONGOING.read_text(encoding="utf-8")
 
-    def test_bare_batch1_starts_files_first_but_legacy_batches_keep_details_first(self):
+    def test_bare_batch_commands_start_saved_task3_filename_capture(self):
         parse = self.helpers["_parse_batch_command"]
-        self.assertEqual(parse("/batch1"), (1, {"await_details_after_files": True}))
+        self.assertEqual(parse("/batch1"), (1, {"save_rename_names": True}))
+        self.assertEqual(parse("/batch2"), (2, {"save_rename_names": True}))
+        self.assertEqual(parse("/batch5"), (5, {"save_rename_names": True}))
         self.assertEqual(
             parse("/batch2\nNaruto Shippuden\nSeason 01\n355"),
             (2, {"title": "Naruto Shippuden", "season": "1", "episode_range": "355"}),

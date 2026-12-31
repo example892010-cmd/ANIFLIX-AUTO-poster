@@ -30,6 +30,11 @@ from helper.file_names import (
     sanitize_filename,
     normalize_anime_title,
 )
+from helper.task3_batches import (
+    QUALITY_ORDER as TASK3_QUALITY_ORDER,
+    build_saved_batch_document,
+    parse_preset_filename,
+)
 from helper.utils import progress_for_pyrogram
 from plugins.antinsfw import check_anti_nsfw
 from plugins.episode_publisher import (
@@ -219,6 +224,8 @@ def _render_filename_for_details(original_filename: str, template: str, details:
 # The task metadata and source message IDs are stored in MongoDB so the collecting
 # state survives a routine worker restart; processing remains sequential per task.
 BATCH_TASKS_COLLECTION = "manual_batch_tasks"
+TASK3_BATCH_PRESETS_COLLECTION = "anime_autopost_saved_batches"
+TASK3_BATCH_PENDING_COLLECTION = "anime_autopost_batch_filename_pending"
 _BATCH_TASK_LOCKS = defaultdict(asyncio.Lock)
 _BATCH_WORKING_USERS: set[int] = set()
 _BATCH_FILE_LIMIT = 3
@@ -249,6 +256,14 @@ def _batch_tasks_collection():
     return codeflixbots.codeflixbots[BATCH_TASKS_COLLECTION]
 
 
+def _task3_batch_presets_collection():
+    return codeflixbots.codeflixbots[TASK3_BATCH_PRESETS_COLLECTION]
+
+
+def _task3_batch_pending_collection():
+    return codeflixbots.codeflixbots[TASK3_BATCH_PENDING_COLLECTION]
+
+
 def _parse_batch_command(message_text: str) -> tuple[int, dict] | None:
     """Parse /batchN details, including /batch1renamed's optional stored URL."""
     raw_lines = (message_text or "").splitlines()
@@ -262,11 +277,11 @@ def _parse_batch_command(message_text: str) -> tuple[int, dict] | None:
     title_on_command = (command_match.group(2) or "").strip()
     detail_lines = ([title_on_command] if title_on_command else []) + [line.strip() for line in raw_lines[1:] if line.strip()]
 
-    # New /batch1 mode: collect all three files first, then ask for title/season/
-    # episode/download link. Other batch commands and /batch1renamed retain their
-    # existing details-first behavior.
-    if command_mode == "1" and not detail_lines:
-        return batch_number, {"await_details_after_files": True}
+    # A command without inline post details enters Task 3's persistent exact-
+    # filename preset mode. The legacy details-first publishing syntax remains
+    # available when the title/season/episode are included with the command.
+    if command_mode in {"1", "2", "3", "4", "5"} and not detail_lines:
+        return batch_number, {"save_rename_names": True}
 
     stored_link = None
     if command_mode == "1renamed" and len(detail_lines) >= 4:
@@ -944,6 +959,57 @@ async def start_manual_batch(client: Client, message):
         await _publish_batch1renamed_link(client, message, details)
         return
 
+    if details.get("save_rename_names"):
+        # Do not replace a preset while Task 3 is actively using one of its
+        # three exact filenames; the active run keeps a consistent snapshot.
+        try:
+            from helper.personal_task3 import has_active_task
+            if await has_active_task():
+                return await message.reply_text(
+                    "⚠️ Task 3 is currently active. Finish it or use /canceltask "
+                    "before changing any saved Batch 1–5 filenames."
+                )
+        except Exception:
+            logger.exception("Could not check Task 3 state before starting batch filename capture")
+            return await message.reply_text(
+                "❌ I could not verify whether Task 3 is active. No saved batch was changed; "
+                "check the Render logs and try again."
+            )
+
+        active = await _active_batch_task(user.id)
+        if active:
+            active_no = active.get("batch_number", "?")
+            return await message.reply_text(
+                f"⚠️ Batch{active_no} is currently {active.get('status', 'active').replace('_', ' ')}. "
+                "Finish or cancel that existing publishing task before saving a Task 3 filename preset."
+            )
+        if int(user.id) in _MEDIA_WAITING_DETAILS or int(user.id) in _MEDIA_PROCESSING or _MEDIA_QUEUES.get(int(user.id)):
+            return await message.reply_text(
+                "⚠️ Finish the current single-file rename queue before saving a Task 3 batch preset."
+            )
+        await _task3_batch_pending_collection().replace_one(
+            {"_id": int(user.id)},
+            {
+                "_id": int(user.id),
+                "user_id": int(user.id),
+                "batch_number": int(batch_number),
+                "filenames": [],
+                "created_at": datetime.now(timezone.utc),
+                "updated_at": datetime.now(timezone.utc),
+            },
+            upsert=True,
+        )
+        return await message.reply_text(
+            f"📦 **Save Batch {batch_number} filenames**\n\n"
+            "Send the three exact filenames as separate messages in this order:\n"
+            "1. 480p filename\n"
+            "2. 720p filename\n"
+            "3. 1080p filename\n\n"
+            "The anime title, season, and episode must match across all three. "
+            "I will preserve every filename exactly as sent.\n\n"
+            "Send /cancel to stop saving."
+        )
+
     active = await _active_batch_task(user.id)
     if active:
         active_no = active.get("batch_number", "?")
@@ -1330,6 +1396,88 @@ async def collect_upload_details(client: Client, message):
     if not user:
         return
     text = (message.text or "").strip()
+
+    # Persistent Task 3 preset capture: each exact filename arrives as its own
+    # text message, in the fixed save order 480p → 720p → 1080p.
+    if _is_batch_admin(user):
+        pending_preset = await _task3_batch_pending_collection().find_one({"_id": int(user.id)})
+        if pending_preset:
+            if re.match(r"^/cancel(?:@\w+)?(?:\s|$)", text, re.I):
+                await _task3_batch_pending_collection().delete_one({"_id": int(user.id)})
+                await message.reply_text("✅ Batch filename saving cancelled. Your previously saved batches were not changed.")
+                raise StopPropagation
+            if re.match(r"^/(?:batch[1-5]|canceltask)(?:@\w+)?(?:\s|$)", text, re.I):
+                return
+            if text.startswith("/"):
+                return
+
+            raw_filename = str(message.text or "")
+            if not raw_filename.strip() or "\n" in raw_filename or "\r" in raw_filename:
+                await message.reply_text("❌ Send one exact filename per message, on a single line. No saved filename was changed.")
+                raise StopPropagation
+            try:
+                parsed_name = parse_preset_filename(raw_filename)
+            except ValueError as exc:
+                await message.reply_text(f"❌ {exc} No saved filename was changed.")
+                raise StopPropagation
+
+            saved_names = list(pending_preset.get("filenames") or [])
+            expected_index = len(saved_names)
+            if expected_index >= len(TASK3_QUALITY_ORDER):
+                await _task3_batch_pending_collection().delete_one({"_id": int(user.id)})
+                await message.reply_text("⚠️ This batch capture was already complete. Start again with /batch1 through /batch5.")
+                raise StopPropagation
+            expected_quality = TASK3_QUALITY_ORDER[expected_index]
+            if parsed_name["quality"] != expected_quality:
+                await message.reply_text(
+                    f"❌ This is filename {expected_index + 1}/3. Send the **{expected_quality}** filename next. "
+                    "The saved text has not been changed."
+                )
+                raise StopPropagation
+
+            if saved_names:
+                first_name = parse_preset_filename(saved_names[0])
+                if (
+                    parsed_name["title_key"] != first_name["title_key"]
+                    or parsed_name["season"] != first_name["season"]
+                    or parsed_name["episode"] != first_name["episode"]
+                ):
+                    await message.reply_text(
+                        "❌ The anime title, season, and episode must match the first saved filename. "
+                        "Send the correct filename for this quality."
+                    )
+                    raise StopPropagation
+
+            candidate_names = saved_names + [raw_filename]
+            if len(candidate_names) == 3:
+                try:
+                    preset_document = build_saved_batch_document(
+                        int(pending_preset["batch_number"]), int(user.id), candidate_names
+                    )
+                    await _task3_batch_presets_collection().replace_one(
+                        {"_id": preset_document["_id"]}, preset_document, upsert=True
+                    )
+                except Exception as exc:
+                    await message.reply_text(f"❌ Could not save this batch: {exc}")
+                    raise StopPropagation
+                await _task3_batch_pending_collection().delete_one({"_id": int(user.id)})
+                await message.reply_text(
+                    f"✅ **BATCH {int(preset_document['batch_number'])} READY**\n\n"
+                    f"Anime: **{preset_document['title']}**\n"
+                    "Saved exactly: 480p, 720p, and 1080p filenames.\n"
+                    "Task 3 will match the original file's anime title and quality to this saved batch."
+                )
+            else:
+                await _task3_batch_pending_collection().update_one(
+                    {"_id": int(user.id)},
+                    {"$set": {"filenames": candidate_names, "updated_at": datetime.now(timezone.utc)}},
+                )
+                next_quality = TASK3_QUALITY_ORDER[len(candidate_names)]
+                await message.reply_text(
+                    f"✅ {expected_quality} filename saved exactly ({len(candidate_names)}/3).\n"
+                    f"Now send the **{next_quality}** filename."
+                )
+            raise StopPropagation
 
     # New /batch1 sequence: after the third source file, accept publishing details
     # and a per-run Download URL. Keep this before the legacy single-file queue

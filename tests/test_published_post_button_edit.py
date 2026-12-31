@@ -85,7 +85,7 @@ ONGOING_SOURCE = (ROOT / "plugins" / "ongoing_posts.py").read_text(encoding="utf
 ONGOING_TREE = ast.parse(ONGOING_SOURCE)
 RECORD_NODE = next(
     node for node in ONGOING_TREE.body
-    if isinstance(node, ast.AsyncFunctionDef) and node.name == "_record_bot_published_ongoing_post"
+    if isinstance(node, ast.AsyncFunctionDef) and node.name == "_record_bot_published_post"
 )
 
 
@@ -241,7 +241,7 @@ class PublishedPostHistoryLookupTests(unittest.IsolatedAsyncioTestCase):
             async def get_chat(self, _target):
                 return SimpleNamespace(id=-100777)
 
-        await ongoing_namespace["_record_bot_published_ongoing_post"](ClientStub(), "@ongoing", 123, "Bleach")
+        await ongoing_namespace["_record_bot_published_post"](ClientStub(), "@ongoing", 123, "Bleach")
         self.assertIsNotNone(collection.args)
         self.assertEqual(collection.args[0][0]["_id"], "-100777:123")
         saved = collection.args[0][1]["$set"]

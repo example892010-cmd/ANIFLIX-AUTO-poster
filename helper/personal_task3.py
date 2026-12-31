@@ -13,6 +13,8 @@ import html
 import logging
 import random
 import re
+import uuid
+from difflib import SequenceMatcher
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -247,8 +249,14 @@ async def _save_state(state: dict[str, Any]):
 
 
 async def _forward_source_item(client, state: dict[str, Any], index: int) -> bool:
+    """Forward one source file and commit the phase only if this task is still active."""
     items = state.get("items") or []
     if index < 0 or index >= len(items):
+        return False
+    task_id = state.get("task_id")
+    latest = await _get_state()
+    if not latest or latest.get("task_id") != task_id or latest.get("phase") != "sending_file":
+        logger.info("Task 3 skipped forwarding because the active task changed or was cancelled")
         return False
     item = items[index]
     try:
@@ -258,16 +266,31 @@ async def _forward_source_item(client, state: dict[str, Any], index: int) -> boo
             message_ids=int(item["source_message_id"]),
         )
     except Exception as exc:
-        state["phase"] = "forward_failed"
-        state["last_error"] = type(exc).__name__
-        await _save_state(state)
+        latest = await _get_state()
+        if latest and latest.get("task_id") == task_id and latest.get("phase") != "cancelled":
+            latest["phase"] = "forward_failed"
+            latest["last_error"] = type(exc).__name__
+            await _save_state(latest)
         logger.exception("Task 3 could not forward source file %s", item.get("source_message_id"))
         return False
-    state["phase"] = "awaiting_prompt"
-    state["current_index"] = index
-    state["items"][index]["forwarded_at"] = datetime.now(timezone.utc)
-    await _save_state(state)
-    logger.info("Task 3 forwarded file %s/%s to Rename Bot", index + 1, len(items))
+
+    latest = await _get_state()
+    if not latest or latest.get("task_id") != task_id or latest.get("phase") == "cancelled":
+        logger.info("Task 3 was cancelled while a source-file forward was in progress")
+        return False
+    latest["phase"] = "awaiting_prompt"
+    latest["current_index"] = index
+    latest_items = list(latest.get("items") or [])
+    if index >= len(latest_items):
+        return False
+    latest_items[index]["forwarded_at"] = datetime.now(timezone.utc)
+    latest["items"] = latest_items
+    await _save_state(latest)
+    logger.info("Task 3 forwarded file %s/%s to Rename Bot", index + 1, len(latest_items))
+
+    # Create the destination posts as soon as a task starts. Subsequent real
+    # Rename Bot percentages edit these same messages in place.
+    await _publish_or_edit_progress(latest, client)
     return True
 
 
@@ -300,9 +323,10 @@ async def handle_anime_file(client, message) -> None:
                 if item["source_filename"].casefold() in completed_names:
                     return
 
-            if not state or phase in {None, "complete", "idle"}:
+            if not state or phase in {None, "complete", "idle", "cancelled"}:
                 state = {
                     "_id": STATE_ID,
+                    "task_id": uuid.uuid4().hex,
                     "phase": "sending_file",
                     "source_chat_id": int(source_chat_id),
                     "rename_bot_id": int(rename_bot_id),
@@ -411,6 +435,9 @@ async def _handle_rename_prompt(client, message, settings, state) -> bool:
             latest["phase"] = "awaiting_document"
             await _save_state(latest)
     logger.info("Task 3 generated filename for file %s: %s", index + 1, new_filename)
+    latest = await _get_state()
+    if latest and latest.get("phase") == "awaiting_document":
+        await _publish_or_edit_progress(latest, client)
     return True
 
 
@@ -516,35 +543,87 @@ async def _handle_document_selection(client, message, state) -> bool:
     return True
 
 
+def _route_match_title(value: str) -> str:
+    """Normalize trailing language/release labels while retaining the anime title."""
+    tokens = re.sub(r"[^a-z0-9]+", " ", normalize_anime_title(value)).split()
+    trailing_noise = {
+        "official", "tamil", "audio", "dub", "dubbed", "sub", "subbed",
+        "version", "eng", "english", "japanese", "dual", "multi",
+        "uncensored", "hindi", "telugu", "malayalam", "kannada", "bengali",
+        "jpn", "hd", "sd", "fhd", "hdrip", "hdtv", "webrip", "web",
+        "dl", "bluray", "brrip", "x264", "x265", "hevc", "av1",
+    }
+    while tokens and tokens[-1] in trailing_noise:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def _route_titles_match(left: str, right: str) -> bool:
+    a = _route_match_title(left)
+    b = _route_match_title(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 10:
+        return False
+    return SequenceMatcher(None, a, b).ratio() >= 0.92
+
+
+def _as_chat_target(value):
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return value
+
+
 async def _progress_targets(state) -> list[Any]:
+    """Return every configured global ongoing destination plus this anime's channel."""
     database = _database()
     first = (state.get("items") or [{}])[0]
-    title = str(first.get("title") or "")
+    title = str(first.get("title") or "").strip()
     title_key = normalize_anime_title(title)
     routes = database["anime_routes"]
     route = await routes.find_one({"title_key": title_key}) if title_key else None
-    if route is None and title.strip():
-        # Support older route documents that saved the title before title_key existed.
+    if route is None and title:
         route = await routes.find_one({
-            "title": {"$regex": "^" + re.escape(title.strip()) + "$", "$options": "i"}
+            "title": {"$regex": "^" + re.escape(title) + "$", "$options": "i"}
         })
+    if route is None and title:
+        # Older saved Anime Channel titles may omit trailing labels such as
+        # "Tamil" that are present in incoming filenames.
+        try:
+            cursor = routes.find({})
+        except (AttributeError, TypeError):
+            cursor = None
+        if cursor is not None:
+            if hasattr(cursor, "limit"):
+                cursor = cursor.limit(1000)
+            async for candidate in cursor:
+                saved_title = str(candidate.get("title") or candidate.get("title_key") or "")
+                if _route_titles_match(title, saved_title):
+                    route = candidate
+                    logger.info("Task 3 matched anime route %r to incoming title %r", saved_title, title)
+                    break
 
     targets: list[Any] = []
     global_doc = await database["ongoing_channel_settings"].find_one({"_id": "global"}) or {}
     for channel in global_doc.get("channels") or []:
-        if channel.get("active", True) is False:
+        if not isinstance(channel, dict) or channel.get("active", True) is False:
             continue
         target = channel.get("chat_id", channel.get("target"))
         if target is not None and str(target).strip():
-            if isinstance(target, str) and target.lstrip("-").isdigit():
-                target = int(target)
-            targets.append(target)
+            targets.append(_as_chat_target(target))
 
     if route:
-        if route.get("individual_channel"):
-            targets.append(route["individual_channel"])
-        ongoing = route.get("ongoing_channels") or ([route.get("ongoing_channel")] if route.get("ongoing_channel") else [])
-        targets.extend(value for value in ongoing if value is not None)
+        # Anime-specific Anime Post channel.
+        individual = route.get("individual_channel")
+        if individual is not None and str(individual).strip():
+            targets.append(_as_chat_target(individual))
+        # Also include any ongoing channels specifically assigned to this anime.
+        ongoing = route.get("ongoing_channels") or (
+            [route.get("ongoing_channel")] if route.get("ongoing_channel") else []
+        )
+        targets.extend(_as_chat_target(value) for value in ongoing if value is not None)
 
     unique: list[Any] = []
     seen = set()
@@ -553,24 +632,43 @@ async def _progress_targets(state) -> list[Any]:
         if key not in seen:
             seen.add(key)
             unique.append(target)
+    logger.info(
+        "Task 3 progress destinations for %r: %s",
+        title,
+        ", ".join(map(str, unique)) if unique else "none configured",
+    )
     return unique
 
 
-async def _publish_or_edit_progress(state) -> None:
-    personal_client = None
-    try:
-        from helper.personal_account import personal_account_manager
-        personal_client = personal_account_manager.client
-    except Exception:
-        pass
+async def _publish_or_edit_progress(state, personal_client=None) -> None:
+    """Publish once per configured destination, then edit those same messages."""
+    current_state = await _get_state()
+    if not current_state or current_state.get("task_id") != state.get("task_id") or current_state.get("phase") == "cancelled":
+        logger.debug("Task 3 skipped a progress publication because the task is no longer active")
+        return
+    # Use the freshest persisted copy, including progress message IDs saved by a
+    # concurrent initial publication.
+    state = current_state
     bot_client = getattr(personal_client, "_aniflix_bot_client", None) if personal_client else None
+    if bot_client is None:
+        try:
+            from helper.personal_account import personal_account_manager
+            bot_client = getattr(personal_account_manager, "bot_client", None)
+            if bot_client is None:
+                linked_personal = getattr(personal_account_manager, "client", None)
+                bot_client = getattr(linked_personal, "_aniflix_bot_client", None)
+        except Exception:
+            bot_client = None
     if bot_client is None or not getattr(bot_client, "is_connected", True):
-        logger.warning("Task 3 progress update received, but the main ANIFLIX bot client is unavailable")
+        logger.error(
+            "Task 3 cannot publish progress: main ANIFLIX bot client is unavailable (client=%s)",
+            "missing" if bot_client is None else "disconnected",
+        )
         return
 
     targets = await _progress_targets(state)
     if not targets:
-        logger.info("Task 3 found no configured Ongoing/Anime channel for progress publication")
+        logger.warning("Task 3 has no configured channel destinations for progress publication")
         return
 
     text = build_progress_post(state)
@@ -590,60 +688,116 @@ async def _publish_or_edit_progress(state) -> None:
                         parse_mode="html",
                         disable_web_page_preview=True,
                     )
+                    logger.debug("Task 3 edited progress post in %s", target)
+                    continue
                 except Exception as edit_error:
                     if "MESSAGE_NOT_MODIFIED" in str(edit_error).upper():
                         continue
-                    logger.warning("Task 3 could not edit progress post in %s (%s); creating a fresh post", target, type(edit_error).__name__)
-                    sent = await bot_client.send_message(
-                        chat_id=target,
-                        text=text,
-                        parse_mode="html",
-                        disable_web_page_preview=True,
+                    logger.warning(
+                        "Task 3 edit failed in %s (%s: %s); sending a replacement",
+                        target, type(edit_error).__name__, str(edit_error)[:240],
                     )
-                    replacement = {"chat_id": target, "message_id": int(sent.id)}
-                    updated_posts = [item for item in updated_posts if str(item.get("chat_id")) != key]
-                    updated_posts.append(replacement)
-            else:
-                sent = await bot_client.send_message(
-                    chat_id=target,
-                    text=text,
-                    parse_mode="html",
-                    disable_web_page_preview=True,
-                )
-                updated_posts.append({"chat_id": target, "message_id": int(sent.id)})
+            sent = await bot_client.send_message(
+                chat_id=target,
+                text=text,
+                parse_mode="html",
+                disable_web_page_preview=True,
+            )
+            replacement = {"chat_id": target, "message_id": int(sent.id)}
+            updated_posts = [item for item in updated_posts if str(item.get("chat_id")) != key]
+            updated_posts.append(replacement)
+            logger.info("Task 3 progress post published in channel %s (message %s)", target, sent.id)
         except Exception as exc:
-            logger.warning("Task 3 could not publish progress in configured channel %s (%s)", target, type(exc).__name__)
+            logger.exception(
+                "Task 3 could not publish progress in configured channel %s (%s: %s)",
+                target, type(exc).__name__, str(exc)[:240],
+            )
 
     state["progress_posts"] = updated_posts
     await _save_state(state)
 
 
-async def _handle_progress_message(message, state) -> bool:
-    payload = parse_progress_payload(_text_of(message))
+async def _handle_progress_message(client, message, state) -> bool:
+    raw_text = _text_of(message)
+    payload = parse_progress_payload(raw_text)
     if not payload or (payload.get("overall") is None and not payload.get("per_quality")):
+        if "%" in raw_text:
+            logger.warning(
+                "Task 3 received a Rename Bot message with percentages but could not parse its progress layout: %s",
+                raw_text[:500].replace("\n", " | "),
+            )
         return False
+    logger.info(
+        "Task 3 received Rename Bot progress: overall=%s, per_quality=%s",
+        payload.get("overall"), payload.get("per_quality"),
+    )
     async with _PROGRESS_LOCK:
-        latest = await _get_state()
-        if not latest or latest.get("phase") in {None, "idle", "complete"}:
-            return True
-        progress = dict(latest.get("progress_by_quality") or {})
-        progress.update(payload.get("per_quality") or {})
-        details = dict(latest.get("progress_details") or {})
-        details.update({key: value for key, value in (payload.get("details") or {}).items() if value})
-        latest["progress_by_quality"] = progress
-        latest["progress_details"] = details
-        if payload.get("overall") is not None:
-            latest["overall_progress"] = payload["overall"]
-        if payload.get("done") is not None:
-            latest["progress_done"] = payload["done"]
-        if payload.get("total") is not None:
-            latest["progress_total"] = payload["total"]
-        if payload.get("workload"):
-            latest["progress_workload"] = payload["workload"]
-        await _save_state(latest)
-        await _publish_or_edit_progress(latest)
+        async with _QUEUE_LOCK:
+            latest = await _get_state()
+            if not latest or latest.get("phase") in {None, "idle", "complete", "cancelled"}:
+                return True
+            progress = dict(latest.get("progress_by_quality") or {})
+            progress.update(payload.get("per_quality") or {})
+            details = dict(latest.get("progress_details") or {})
+            details.update({key: value for key, value in (payload.get("details") or {}).items() if value})
+            latest["progress_by_quality"] = progress
+            latest["progress_details"] = details
+            if payload.get("overall") is not None:
+                latest["overall_progress"] = payload["overall"]
+            if payload.get("done") is not None:
+                latest["progress_done"] = payload["done"]
+            if payload.get("total") is not None:
+                latest["progress_total"] = payload["total"]
+            if payload.get("workload"):
+                latest["progress_workload"] = payload["workload"]
+            await _save_state(latest)
+        # The cancel command takes the same lock order and marks the state
+        # cancelled before any subsequent progress callback may publish.
+        current = await _get_state()
+        if current and current.get("task_id") == latest.get("task_id") and current.get("phase") != "cancelled":
+            await _publish_or_edit_progress(current, client)
     return True
 
+
+
+async def cancel_current_task(bot_client=None) -> dict[str, Any]:
+    """Cancel the active Task 3 state and prevent any later handler from resuming it."""
+    async with _PROGRESS_LOCK:
+        async with _QUEUE_LOCK:
+            state = await _get_state()
+            if not state or state.get("phase") in {None, "idle", "complete", "cancelled"}:
+                return {"cancelled": False, "reason": "no_active_task"}
+            title = str((state.get("items") or [{}])[0].get("title") or "Anime")
+            posts = list(state.get("progress_posts") or [])
+            state["phase"] = "cancelled"
+            state["cancelled_at"] = datetime.now(timezone.utc)
+            state["cancelled_title"] = title
+            state["progress_posts"] = []
+            state["last_error"] = "cancelled_by_admin"
+            await _save_state(state)
+
+    if bot_client is not None:
+        cancel_text = (
+            "🛑 <b>Anime Post Task Cancelled</b>\n\n"
+            f"▸ <b>{html.escape(title)}</b>\n"
+            "This task was stopped by an administrator."
+        )
+        for post in posts:
+            try:
+                await bot_client.edit_message_text(
+                    chat_id=_as_chat_target(post.get("chat_id")),
+                    message_id=int(post["message_id"]),
+                    text=cancel_text,
+                    parse_mode="html",
+                    disable_web_page_preview=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Task 3 cancellation could not update progress post %s in %s (%s)",
+                    post.get("message_id"), post.get("chat_id"), type(exc).__name__,
+                )
+    logger.info("Task 3 cancelled active task %r", title)
+    return {"cancelled": True, "title": title, "progress_posts": len(posts)}
 
 def _expected_output_item(state, filename: str):
     basename = Path(str(filename).replace("\\", "/")).name.casefold()
@@ -745,7 +899,9 @@ async def handle_rename_bot_message(client, message) -> None:
             return
         if await _handle_document_selection(client, message, state):
             return
-        await _handle_progress_message(message, state)
+        handled_progress = await _handle_progress_message(client, message, state)
+        if not handled_progress and ("progress" in _text_of(message).casefold() or "%" in _text_of(message)):
+            logger.debug("Task 3 ignored non-matching Rename Bot status message %s", message.id)
         # Progress/status text never qualifies as an output; only a media
         # attachment with a matching generated filename is forwarded.
         await _handle_output_document(client, message, state)

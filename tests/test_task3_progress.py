@@ -1,0 +1,400 @@
+import asyncio
+from copy import deepcopy
+from types import SimpleNamespace
+
+from helper.personal_task3 import (
+    _document_button_position,
+    build_progress_post,
+    handle_anime_file,
+    handle_rename_bot_message,
+    parse_progress_payload,
+)
+
+
+PROGRESS_SAMPLE = """⚡ Anime Post Progress  ⠋  [3m 35s]
+▸ file anime title here S01 EP01 480p,720p,1080p...
+▓▓▓▓░░░░░░ 44% • 1/4 Done • 3×Enc + 6×Up
+
+1️⃣ 480ᴘ  [▓▓▓▓░░░░] 44%
+   34.2/78.2 MB • 3.08x • 293 KB/s • 2m 33s
+2️⃣ 720ᴘ  [▓▓░░░░░░] 29%
+   54.0/188.5 MB • 2.01x • 466 KB/s • 4m 55s
+3️⃣ 1080ᴘ [▓░░░░░░░] 21%
+   111.5/528.9 MB • 1.48x • 199 KB/s • 35m 39s
+
+📊 CPU: 77.8%  |  RAM: 11.6/31.3 GB (37.1%)"""
+
+
+class FakeResult:
+    def __init__(self, modified_count=1):
+        self.modified_count = modified_count
+
+
+class FakeCollection:
+    def __init__(self, document=None):
+        self.document = deepcopy(document)
+
+    async def find_one(self, query):
+        if self.document is None:
+            return None
+        for key, expected in query.items():
+            if self.document.get(key) != expected:
+                return None
+        return deepcopy(self.document)
+
+    async def update_one(self, query, update, upsert=False):
+        if self.document is None and upsert:
+            self.document = {"_id": query.get("_id")}
+        if self.document is None or self.document.get("_id") != query.get("_id"):
+            return FakeResult(0)
+        before = deepcopy(self.document)
+        self.document.update(deepcopy(update.get("$set", {})))
+        if "$setOnInsert" in update and len(before) == 1:
+            self.document.update(deepcopy(update["$setOnInsert"]))
+        return FakeResult(1 if self.document != before else 0)
+
+
+class FakeDatabase:
+    def __init__(self):
+        self.collections = {
+            "anime_autopost_settings": FakeCollection({
+                "_id": "primary",
+                "anime_file_channel_id": -100777,
+                "rename_bot_id": 555,
+                "rename_format": "{title} S{season} Ep{episode} [{quality}].mkv",
+            }),
+            "anime_autopost_task3_state": FakeCollection(),
+            "anime_routes": FakeCollection(),
+            "ongoing_channel_settings": FakeCollection({"_id": "global", "channels": []}),
+        }
+
+    def __getitem__(self, key):
+        return self.collections[key]
+
+
+class FakeClient:
+    def __init__(self):
+        self.forwarded = []
+        self.sent = []
+
+    async def forward_messages(self, **kwargs):
+        self.forwarded.append(kwargs)
+        return []
+
+    async def send_message(self, chat_id, text):
+        self.sent.append((chat_id, text))
+        return SimpleNamespace(id=9000 + len(self.sent))
+
+
+class FakePrompt:
+    def __init__(self, filename, message_id):
+        self.id = message_id
+        self.chat = SimpleNamespace(id=555)
+        self.from_user = SimpleNamespace(id=555)
+        self.text = f"Please Enter New Filename...\n\nOld File Name :- {filename}"
+        self.replies = []
+        self.reply_markup = None
+        self.clicked = []
+
+    async def reply_text(self, text, quote=True, parse_mode=None):
+        self.replies.append((text, quote, parse_mode))
+
+    async def click(self, row, column, timeout=20):
+        self.clicked.append((row, column, timeout))
+        return SimpleNamespace(message="Document selected")
+
+
+class FakeButtonMessage:
+    def __init__(self, message_id):
+        self.id = message_id
+        self.chat = SimpleNamespace(id=555)
+        self.from_user = SimpleNamespace(id=555)
+        self.text = "Choose output type"
+        self.reply_markup = SimpleNamespace(inline_keyboard=[[
+            SimpleNamespace(text="📄 Document", callback_data=b"doc"),
+            SimpleNamespace(text="Video", callback_data=b"video"),
+        ]])
+        self.clicked = []
+
+    async def click(self, row, column, timeout=20):
+        self.clicked.append((row, column, timeout))
+        return SimpleNamespace(message="Document selected")
+
+
+class FakeOutput:
+    def __init__(self, filename, message_id):
+        self.id = message_id
+        self.chat = SimpleNamespace(id=555)
+        self.from_user = SimpleNamespace(id=555)
+        self.document = SimpleNamespace(file_name=filename)
+        self.video = self.audio = self.animation = None
+        self.text = None
+
+
+def test_progress_parser_reads_aggregate_and_each_resolution_from_rename_bot():
+    result = parse_progress_payload(PROGRESS_SAMPLE)
+    assert result["overall"] == 44
+    assert result["per_quality"] == {"480p": 44, "720p": 29, "1080p": 21}
+    assert (result["done"], result["total"]) == (1, 4)
+    assert result["workload"] == "3×Enc + 6×Up"
+    assert "34.2/78.2 MB" in result["details"]["480p"]
+
+
+def test_progress_renderer_places_overall_bar_under_anime_title():
+    rendered = build_progress_post({
+        "items": [{"title": "Example Anime", "season": "01", "episode": "03"}],
+        "started_at": None,
+        "progress_by_quality": {"480p": 44, "720p": 29, "1080p": 21},
+        "overall_progress": 44,
+        "progress_done": 1,
+        "progress_total": 4,
+        "progress_workload": "3×Enc + 6×Up",
+    })
+    assert "Example Anime S01 EP03" in rendered
+    title_index = rendered.index("Example Anime")
+    overall_index = rendered.index("44%")
+    quality_index = rendered.index("480ᴘ")
+    assert title_index < overall_index < quality_index
+    assert "simulated display" in rendered
+
+
+def test_progress_post_shows_measured_rename_time_for_each_quality():
+    rendered = build_progress_post({
+        "items": [
+            {"title": "Example Anime", "season": "01", "episode": "03", "quality": "480p", "rename_duration_seconds": 2},
+            {"quality": "720p", "rename_duration_seconds": 3},
+            {"quality": "1080p", "rename_duration_seconds": 4},
+        ],
+        "started_at": None,
+        "progress_by_quality": {"480p": 44, "720p": 29, "1080p": 21},
+        "overall_progress": 44,
+    })
+    assert "Rename response: 2s" in rendered
+    assert "Rename response: 3s" in rendered
+    assert "Rename response: 4s" in rendered
+
+
+def test_document_button_detection_only_selects_document_callback():
+    message = FakeButtonMessage(1)
+    assert _document_button_position(message) == (0, 0)
+
+
+def test_document_button_detection_supports_normal_reply_keyboard():
+    message = FakeButtonMessage(1)
+    message.reply_markup = SimpleNamespace(keyboard=[[
+        SimpleNamespace(text="Document"),
+        SimpleNamespace(text="Video"),
+    ]])
+    assert _document_button_position(message) == (0, 0)
+
+
+def test_progress_targets_include_all_global_and_anime_destinations(monkeypatch):
+    import helper.personal_task3 as task3
+    from helper.file_names import normalize_anime_title
+
+    database = FakeDatabase()
+    database.collections["ongoing_channel_settings"].document = {
+        "_id": "global",
+        "channels": [
+            {"chat_id": -1001, "active": True},
+            {"chat_id": "-1002", "active": True},
+            {"chat_id": -1009, "active": False},
+        ],
+    }
+    database.collections["anime_routes"].document = {
+        "title_key": normalize_anime_title("Example Anime"),
+        "individual_channel": -1003,
+        "ongoing_channels": ["@ExampleOngoing"],
+    }
+    monkeypatch.setattr(task3, "_database", lambda: database)
+
+    async def check():
+        targets = await task3._progress_targets({
+            "items": [{"title": "Example Anime"}],
+        })
+        assert targets == [-1001, -1002, -1003, "@ExampleOngoing"]
+
+    asyncio.run(check())
+
+
+def test_progress_post_is_sent_then_edited_in_each_configured_channel(monkeypatch):
+    import sys
+    import types
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    database.collections["ongoing_channel_settings"].document = {
+        "_id": "global",
+        "channels": [{"chat_id": -1001}, {"chat_id": -1002}],
+    }
+    monkeypatch.setattr(task3, "_database", lambda: database)
+
+    class FakeBot:
+        is_connected = True
+
+        def __init__(self):
+            self.sent = []
+            self.edited = []
+
+        async def send_message(self, **kwargs):
+            self.sent.append(kwargs)
+            return SimpleNamespace(id=500 + len(self.sent))
+
+        async def edit_message_text(self, **kwargs):
+            self.edited.append(kwargs)
+
+    fake_bot = FakeBot()
+    fake_personal = SimpleNamespace(_aniflix_bot_client=fake_bot)
+    fake_manager_module = types.ModuleType("helper.personal_account")
+    fake_manager_module.personal_account_manager = SimpleNamespace(client=fake_personal)
+    monkeypatch.setitem(sys.modules, "helper.personal_account", fake_manager_module)
+
+    async def check():
+        state = {
+            "_id": "primary",
+            "phase": "waiting_outputs",
+            "source_chat_id": -100777,
+            "rename_bot_id": 555,
+            "items": [{"title": "Example Anime", "season": "01", "episode": "01"}],
+            "progress_by_quality": {"480p": 44, "720p": 29, "1080p": 21},
+            "overall_progress": 44,
+            "started_at": None,
+        }
+        await task3._publish_or_edit_progress(state)
+        assert [item["chat_id"] for item in fake_bot.sent] == [-1001, -1002]
+        saved = await task3._get_state()
+        assert len(saved["progress_posts"]) == 2
+        await task3._publish_or_edit_progress(saved)
+        assert [item["chat_id"] for item in fake_bot.edited] == [-1001, -1002]
+
+    asyncio.run(check())
+
+
+def test_personal_handler_registration_is_idempotent(monkeypatch):
+    import sys
+    import types
+    import helper.personal_task3 as task3
+
+    class FakeHandler:
+        def __init__(self, callback, filter_value):
+            self.callback = callback
+            self.filter_value = filter_value
+
+    fake_filters = SimpleNamespace(channel="channel-filter", private="private-filter")
+    fake_pyrogram = types.ModuleType("pyrogram")
+    fake_pyrogram.filters = fake_filters
+    fake_handlers = types.ModuleType("pyrogram.handlers")
+    fake_handlers.MessageHandler = FakeHandler
+    fake_handlers.EditedMessageHandler = FakeHandler
+    monkeypatch.setitem(sys.modules, "pyrogram", fake_pyrogram)
+    monkeypatch.setitem(sys.modules, "pyrogram.handlers", fake_handlers)
+
+    class FakeHandlerClient:
+        def __init__(self):
+            self.handlers = []
+
+        def add_handler(self, handler, group=0):
+            self.handlers.append((handler, group))
+
+    client = FakeHandlerClient()
+    assert task3.install_personal_task3_handlers(client) is True
+    assert task3.install_personal_task3_handlers(client) is False
+    assert len(client.handlers) == 3
+    assert all(group == 50 for _handler, group in client.handlers)
+
+
+def test_task3_clicks_document_when_rename_bot_edits_prompt_message(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    client = FakeClient()
+    filename = "Example Anime S01E01 480p.mkv"
+
+    async def workflow():
+        source = SimpleNamespace(
+            id=1,
+            chat=SimpleNamespace(id=-100777),
+            document=SimpleNamespace(file_name=filename),
+            video=None,
+            audio=None,
+            animation=None,
+        )
+        await handle_anime_file(client, source)
+        prompt = FakePrompt(filename, 101)
+        await handle_rename_bot_message(client, prompt)
+        prompt.reply_markup = FakeButtonMessage(101).reply_markup
+        # The same prompt is edited to add the Document/Video buttons.
+        await handle_rename_bot_message(client, prompt)
+        assert prompt.clicked == [(0, 0, 20)]
+        state = await task3._get_state()
+        assert state["phase"] == "awaiting_more_files"
+        assert state["selected_count"] == 1
+
+    asyncio.run(workflow())
+
+
+def test_task3_forwards_sequentially_clicks_document_and_collects_outputs(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    client = FakeClient()
+
+    def source_message(message_id, filename):
+        return SimpleNamespace(
+            id=message_id,
+            chat=SimpleNamespace(id=-100777),
+            document=SimpleNamespace(file_name=filename),
+            video=None,
+            audio=None,
+            animation=None,
+        )
+
+    files = [
+        "Example Anime S01E01 480p.mkv",
+        "Example Anime S01E01 720p.mkv",
+        "Example Anime S01E01 1080p.mkv",
+    ]
+
+    async def workflow():
+        await handle_anime_file(client, source_message(1, files[0]))
+        assert len(client.forwarded) == 1
+        await handle_anime_file(client, source_message(2, files[1]))
+        await handle_anime_file(client, source_message(3, files[2]))
+        assert len(client.forwarded) == 1  # next file waits for Document click
+
+        prompt1 = FakePrompt(files[0], 101)
+        await handle_rename_bot_message(client, prompt1)
+        assert prompt1.replies and prompt1.replies[0][0].endswith("[480p].mkv")
+        button1 = FakeButtonMessage(201)
+        await handle_rename_bot_message(client, button1)
+        assert button1.clicked == [(0, 0, 20)]
+        assert len(client.forwarded) == 2
+
+        prompt2 = FakePrompt(files[1], 102)
+        await handle_rename_bot_message(client, prompt2)
+        button2 = FakeButtonMessage(202)
+        await handle_rename_bot_message(client, button2)
+        assert len(client.forwarded) == 3
+
+        prompt3 = FakePrompt(files[2], 103)
+        await handle_rename_bot_message(client, prompt3)
+        button3 = FakeButtonMessage(203)
+        await handle_rename_bot_message(client, button3)
+        assert client.sent == [(-100777, "/getlinkauto")]
+        state = await task3._get_state()
+        assert state["phase"] == "waiting_outputs"
+        assert state["selected_count"] == 3
+
+        for index, quality in enumerate(("480p", "720p", "1080p"), start=1):
+            output_name = f"Example Anime S01 Ep01 [{quality}].mkv"
+            await handle_rename_bot_message(client, FakeOutput(output_name, 300 + index))
+
+        state = await task3._get_state()
+        assert state["phase"] == "complete"
+        assert len(state["outputs_forwarded"]) == 3
+        # 3 original inputs + 3 completed outputs were forwarded by the user account.
+        assert len(client.forwarded) == 6
+
+    asyncio.run(workflow())

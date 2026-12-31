@@ -30,9 +30,32 @@ class FakeResult:
         self.modified_count = modified_count
 
 
+class FakeCursor:
+    def __init__(self, documents):
+        self.documents = list(documents)
+
+    def limit(self, count):
+        self.documents = self.documents[:count]
+        return self
+
+    def __aiter__(self):
+        self._iterator = iter(self.documents)
+        return self
+
+    async def __anext__(self):
+        try:
+            return deepcopy(next(self._iterator))
+        except StopIteration:
+            raise StopAsyncIteration
+
+
 class FakeCollection:
     def __init__(self, document=None):
         self.document = deepcopy(document)
+        self.documents = [deepcopy(document)] if document else []
+
+    def find(self, query):
+        return FakeCursor(self.documents)
 
     async def find_one(self, query):
         if self.document is None:
@@ -51,6 +74,7 @@ class FakeCollection:
         self.document.update(deepcopy(update.get("$set", {})))
         if "$setOnInsert" in update and len(before) == 1:
             self.document.update(deepcopy(update["$setOnInsert"]))
+        self.documents = [deepcopy(self.document)]
         return FakeResult(1 if self.document != before else 0)
 
 
@@ -72,10 +96,26 @@ class FakeDatabase:
         return self.collections[key]
 
 
+class FakeBotPublisher:
+    is_connected = True
+
+    def __init__(self):
+        self.sent = []
+        self.edited = []
+
+    async def send_message(self, **kwargs):
+        self.sent.append(kwargs)
+        return SimpleNamespace(id=500 + len(self.sent))
+
+    async def edit_message_text(self, **kwargs):
+        self.edited.append(kwargs)
+
+
 class FakeClient:
     def __init__(self):
         self.forwarded = []
         self.sent = []
+        self._aniflix_bot_client = FakeBotPublisher()
 
     async def forward_messages(self, **kwargs):
         self.forwarded.append(kwargs)
@@ -246,12 +286,13 @@ def test_progress_post_is_sent_then_edited_in_each_configured_channel(monkeypatc
     fake_bot = FakeBot()
     fake_personal = SimpleNamespace(_aniflix_bot_client=fake_bot)
     fake_manager_module = types.ModuleType("helper.personal_account")
-    fake_manager_module.personal_account_manager = SimpleNamespace(client=fake_personal)
+    fake_manager_module.personal_account_manager = SimpleNamespace(client=fake_personal, bot_client=fake_bot)
     monkeypatch.setitem(sys.modules, "helper.personal_account", fake_manager_module)
 
     async def check():
         state = {
             "_id": "primary",
+            "task_id": "test-task",
             "phase": "waiting_outputs",
             "source_chat_id": -100777,
             "rename_bot_id": 555,
@@ -259,7 +300,9 @@ def test_progress_post_is_sent_then_edited_in_each_configured_channel(monkeypatc
             "progress_by_quality": {"480p": 44, "720p": 29, "1080p": 21},
             "overall_progress": 44,
             "started_at": None,
+            "progress_posts": [],
         }
+        await task3._save_state(state)
         await task3._publish_or_edit_progress(state)
         assert [item["chat_id"] for item in fake_bot.sent] == [-1001, -1002]
         saved = await task3._get_state()
@@ -398,3 +441,213 @@ def test_task3_forwards_sequentially_clicks_document_and_collects_outputs(monkey
         assert len(client.forwarded) == 6
 
     asyncio.run(workflow())
+
+
+def test_progress_target_matches_route_when_filename_has_trailing_tamil_label(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    database.collections["ongoing_channel_settings"].document = {
+        "_id": "global", "channels": [{"chat_id": -1001, "active": True}],
+    }
+    route = {
+        "_id": "route1", "title": "Naruto Shippuden", "title_key": "naruto shippuden",
+        "individual_channel": -1003,
+    }
+    database.collections["anime_routes"].document = None
+    database.collections["anime_routes"].documents = [route]
+    monkeypatch.setattr(task3, "_database", lambda: database)
+
+    async def check():
+        targets = await task3._progress_targets({
+            "items": [{"title": "Naruto Shippuden Tamil"}],
+        })
+        assert targets == [-1001, -1003]
+
+    asyncio.run(check())
+
+
+def test_cancel_current_task_marks_state_cancelled_and_updates_posts(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    database.collections["anime_autopost_task3_state"].document = {
+        "_id": "primary", "task_id": "cancel-me", "phase": "waiting_outputs",
+        "items": [{"title": "Example Anime"}],
+        "progress_posts": [{"chat_id": -1001, "message_id": 77}],
+    }
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    publisher = FakeBotPublisher()
+
+    async def check():
+        result = await task3.cancel_current_task(publisher)
+        assert result["cancelled"] is True
+        state = await task3._get_state()
+        assert state["phase"] == "cancelled"
+        assert state["progress_posts"] == []
+        assert publisher.edited and publisher.edited[0]["chat_id"] == -1001
+        second = await task3.cancel_current_task(publisher)
+        assert second["cancelled"] is False
+
+        # The next source upload starts a fresh Task 3 run after cancellation.
+        client = FakeClient()
+        source = SimpleNamespace(
+            id=99,
+            chat=SimpleNamespace(id=-100777),
+            document=SimpleNamespace(file_name="Example Anime S01E02 480p.mkv"),
+            video=None,
+            audio=None,
+            animation=None,
+        )
+        await handle_anime_file(client, source)
+        restarted = await task3._get_state()
+        assert restarted["phase"] == "awaiting_prompt"
+        assert restarted["task_id"] != "cancel-me"
+        assert len(client.forwarded) == 1
+
+    asyncio.run(check())
+
+
+def test_real_progress_update_edits_all_global_and_matching_anime_channels(monkeypatch):
+    import helper.personal_task3 as task3
+    from helper.file_names import normalize_anime_title
+
+    database = FakeDatabase()
+    database.collections["ongoing_channel_settings"].document = {
+        "_id": "global",
+        "channels": [
+            {"chat_id": -1001, "active": True},
+            {"chat_id": -1002, "active": True},
+        ],
+    }
+    database.collections["anime_routes"].document = {
+        "_id": "route",
+        "title": "Naruto Shippuden",
+        "title_key": normalize_anime_title("Naruto Shippuden"),
+        "individual_channel": -1003,
+        "ongoing_channels": ["@NarutoOngoing"],
+    }
+    database.collections["anime_routes"].documents = [deepcopy(database.collections["anime_routes"].document)]
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    publisher = FakeBotPublisher()
+    personal = SimpleNamespace(_aniflix_bot_client=publisher)
+
+    state = {
+        "_id": "primary",
+        "task_id": "progress-test",
+        "phase": "waiting_outputs",
+        "source_chat_id": -100777,
+        "rename_bot_id": 555,
+        "items": [{"title": "Naruto Shippuden Tamil", "season": "19", "episode": "408"}],
+        "progress_by_quality": {},
+        "started_at": None,
+        "progress_posts": [],
+    }
+
+    async def check():
+        await task3._save_state(state)
+        message = SimpleNamespace(text=PROGRESS_SAMPLE.replace("file anime title here S01 EP01", "Naruto Shippuden Tamil S19 EP408"))
+        await task3._handle_progress_message(personal, message, state)
+        saved = await task3._get_state()
+        assert saved["overall_progress"] == 44
+        assert saved["progress_by_quality"] == {"480p": 44, "720p": 29, "1080p": 21}
+        assert [item["chat_id"] for item in publisher.sent] == [-1001, -1002, -1003, "@NarutoOngoing"]
+        assert len(saved["progress_posts"]) == 4
+
+    asyncio.run(check())
+
+
+def test_canceltask_command_is_registered_and_runs_from_private_bot_chat(monkeypatch):
+    import importlib
+    import sys
+    import types
+
+    class DummyFilter:
+        def __and__(self, other):
+            return self
+
+    class DummyFilters:
+        private = DummyFilter()
+
+        @staticmethod
+        def command(name):
+            assert name == "canceltask"
+            return DummyFilter()
+
+    class DummyClient:
+        @classmethod
+        def on_message(cls, filter_value):
+            return lambda callback: callback
+
+    fake_pyrogram = types.ModuleType("pyrogram")
+    fake_pyrogram.Client = DummyClient
+    fake_pyrogram.filters = DummyFilters
+    monkeypatch.setitem(sys.modules, "pyrogram", fake_pyrogram)
+    sys.modules.pop("plugins.task3_control", None)
+    control = importlib.import_module("plugins.task3_control")
+
+    calls = []
+
+    async def fake_cancel(client):
+        calls.append(client)
+        return {"cancelled": True, "title": "Example Anime", "progress_posts": 1}
+
+    monkeypatch.setattr(control, "is_admin_user", lambda user: True)
+    monkeypatch.setattr(control, "cancel_current_task", fake_cancel)
+
+    class FakeMessage:
+        from_user = SimpleNamespace(id=123)
+
+        def __init__(self):
+            self.replies = []
+
+        async def reply_text(self, text):
+            self.replies.append(text)
+
+    async def check():
+        client = SimpleNamespace()
+        message = FakeMessage()
+        await control.cancel_anime_autopost_task(client, message)
+        assert calls == [client]
+        assert "cancelled successfully" in message.replies[0]
+        assert "start a new task" in message.replies[0]
+
+    asyncio.run(check())
+    sys.modules.pop("plugins.task3_control", None)
+
+
+def test_first_uploaded_file_creates_progress_posts_immediately(monkeypatch):
+    import helper.personal_task3 as task3
+    from helper.file_names import normalize_anime_title
+
+    database = FakeDatabase()
+    database.collections["ongoing_channel_settings"].document = {
+        "_id": "global", "channels": [{"chat_id": -1001, "active": True}],
+    }
+    route = {
+        "_id": "route", "title": "Example Anime",
+        "title_key": normalize_anime_title("Example Anime"),
+        "individual_channel": -1002,
+    }
+    database.collections["anime_routes"].document = route
+    database.collections["anime_routes"].documents = [deepcopy(route)]
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    client = FakeClient()
+    source = SimpleNamespace(
+        id=1,
+        chat=SimpleNamespace(id=-100777),
+        document=SimpleNamespace(file_name="Example Anime S01E01 480p.mkv"),
+        video=None,
+        audio=None,
+        animation=None,
+    )
+
+    async def check():
+        await handle_anime_file(client, source)
+        state = await task3._get_state()
+        assert state["phase"] == "awaiting_prompt"
+        assert [item["chat_id"] for item in client._aniflix_bot_client.sent] == [-1001, -1002]
+        assert len(state["progress_posts"]) == 2
+        assert "0%" in client._aniflix_bot_client.sent[0]["text"]
+
+    asyncio.run(check())

@@ -42,6 +42,10 @@ class Bot(Client):
 
         try:
             await super().start(*args, **kwargs)
+            # Attach the bot client to the personal user session after both
+            # clients are online. This also covers sessions restored at startup.
+            personal_account_manager.set_bot_client(self)
+            self.personal_client = personal_account_manager.client
         except Exception:
             try:
                 await personal_account_manager.stop()

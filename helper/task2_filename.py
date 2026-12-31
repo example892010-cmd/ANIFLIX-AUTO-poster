@@ -67,7 +67,23 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
 
     quality_match = _QUALITY_PATTERN.search(stem)
     codec_match = _CODEC_PATTERN.search(stem)
-    audio_match = _AUDIO_PATTERN.search(stem)
+    # A language word can legitimately be part of an anime title (for example,
+    # "Naruto Shippuden Tamil"). Prefer an audio tag that appears after the
+    # episode marker; never strip a title word merely because it matches a
+    # language name. If there is no episode marker, only treat a language token
+    # after the quality marker as release metadata.
+    audio_matches = list(_AUDIO_PATTERN.finditer(stem))
+    audio_match = None
+    if episode_match:
+        audio_match = next(
+            (match for match in audio_matches if match.start() >= episode_match.end()),
+            None,
+        )
+    elif quality_match:
+        audio_match = next(
+            (match for match in audio_matches if match.start() >= quality_match.end()),
+            None,
+        )
     subtitle_match = _SUBTITLE_PATTERN.search(stem)
     special_match = _SPECIAL_PATTERN.search(stem)
 
@@ -85,8 +101,17 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
 
     # Remove known ancillary tags in case they occur before the quality token.
     for match in (codec_match, audio_match, subtitle_match, special_match):
-        if match and match.start() < len(title_source):
-            title_source = title_source.replace(match.group(0), " ")
+        if not match or match.start() >= len(title_source):
+            continue
+        # Bracketed release tags are removed by _clean_part below. Avoid a
+        # global string replacement here because the same word may be part of
+        # the anime title (e.g. "Naruto Shippuden Tamil [Tamil]").
+        before = stem[match.start() - 1] if match.start() > 0 else ""
+        after_index = match.end()
+        after = stem[after_index] if after_index < len(stem) else ""
+        if before == "[" and after == "]":
+            continue
+        title_source = title_source.replace(match.group(0), " ", 1)
 
     title = _clean_part(title_source)
     for match in (codec_match, audio_match, subtitle_match, special_match):

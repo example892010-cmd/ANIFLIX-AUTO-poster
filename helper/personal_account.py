@@ -68,6 +68,22 @@ class PersonalAccountManager:
         return Client(**kwargs)
 
     @staticmethod
+    async def _prime_peer_cache(client: Client) -> None:
+        """Populate Pyrogram's in-memory peer cache from the logged-in dialogs."""
+        try:
+            loaded = 0
+            async for _dialog in client.get_dialogs():
+                loaded += 1
+            logger.info(
+                "Personal-account peer cache initialized from %s Telegram dialogs",
+                loaded,
+            )
+        except Exception:
+            # Do not invalidate a valid login if Telegram temporarily refuses
+            # dialog enumeration. The normal client remains available.
+            logger.exception("Could not fully initialize personal-account peer cache")
+
+    @staticmethod
     def _install_task2_handlers(client: Client) -> None:
         """Attach the Task 2 channel and Rename Bot handlers to the user client."""
         try:
@@ -110,6 +126,11 @@ class PersonalAccountManager:
                 session_string = self._fernet().decrypt(encrypted.encode("ascii")).decode("utf-8")
                 client = self._new_client("aniflix_personal_account", session_string)
                 await client.start()
+                # Pyrogram session strings do not carry the SQLite peer cache.
+                # Rehydrate it from the account's dialogs before automation
+                # handlers begin processing channel updates; otherwise updates
+                # for known channel IDs can fail with "Peer id invalid".
+                await self._prime_peer_cache(client)
                 self._install_task2_handlers(client)
                 if self.bot_client is not None:
                     client._aniflix_bot_client = self.bot_client

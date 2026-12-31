@@ -413,6 +413,9 @@ def test_task3_forwards_sequentially_clicks_document_and_collects_outputs(monkey
         button1 = FakeButtonMessage(201)
         await handle_rename_bot_message(client, button1)
         assert button1.clicked == [(0, 0, 20)]
+        # /getlinkauto is sent once immediately after the first Document click,
+        # before the next original file is forwarded.
+        assert client.sent == [(-100777, "/getlinkauto")]
         assert len(client.forwarded) == 2
 
         prompt2 = FakePrompt(files[1], 102)
@@ -651,3 +654,77 @@ def test_first_uploaded_file_creates_progress_posts_immediately(monkeypatch):
         assert "0%" in client._aniflix_bot_client.sent[0]["text"]
 
     asyncio.run(check())
+
+
+def test_task3_accepts_1080p_when_caption_has_quality_and_filename_is_generic(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    client = FakeClient()
+
+    def source(message_id, filename, caption=""):
+        return SimpleNamespace(
+            id=message_id,
+            chat=SimpleNamespace(id=-100777),
+            caption=caption,
+            document=SimpleNamespace(file_name=filename),
+            video=None, audio=None, animation=None,
+        )
+
+    async def workflow():
+        await handle_anime_file(client, source(1, "Example Anime S01E01 480p.mkv"))
+        await handle_anime_file(client, source(2, "Example Anime S01E01 720p.mkv"))
+        await handle_anime_file(
+            client,
+            source(3, "video.mp4", "Example Anime S01E01 1080p Tamil"),
+        )
+        state = await task3._get_state()
+        assert [item["quality"] for item in state["items"]] == ["480p", "720p", "1080p"]
+        assert len(client.forwarded) == 1  # remaining files still wait for Document clicks
+
+    asyncio.run(workflow())
+
+
+def test_task3_accepts_third_resolution_uploaded_after_second_document_selection(monkeypatch):
+    import helper.personal_task3 as task3
+
+    database = FakeDatabase()
+    monkeypatch.setattr(task3, "_database", lambda: database)
+    client = FakeClient()
+    files = [
+        "Example Anime S01E01 480p.mkv",
+        "Example Anime S01E01 720p.mkv",
+        "Example Anime S01E01 1080p.mkv",
+    ]
+
+    def source(message_id, filename):
+        return SimpleNamespace(
+            id=message_id, chat=SimpleNamespace(id=-100777),
+            document=SimpleNamespace(file_name=filename),
+            video=None, audio=None, animation=None,
+        )
+
+    async def workflow():
+        await handle_anime_file(client, source(1, files[0]))
+        await handle_rename_bot_message(client, FakePrompt(files[0], 101))
+        await handle_rename_bot_message(client, FakeButtonMessage(201))
+        assert len(client.forwarded) == 1
+        assert client.sent == [(-100777, "/getlinkauto")]
+
+        await handle_anime_file(client, source(2, files[1]))
+        assert len(client.forwarded) == 2
+        await handle_rename_bot_message(client, FakePrompt(files[1], 102))
+        await handle_rename_bot_message(client, FakeButtonMessage(202))
+        assert len(client.forwarded) == 2
+
+        await handle_anime_file(client, source(3, files[2]))
+        assert len(client.forwarded) == 3
+        await handle_rename_bot_message(client, FakePrompt(files[2], 103))
+        await handle_rename_bot_message(client, FakeButtonMessage(203))
+        state = await task3._get_state()
+        assert state["phase"] == "waiting_outputs"
+        assert state["selected_count"] == 3
+        assert client.sent == [(-100777, "/getlinkauto")]
+
+    asyncio.run(workflow())

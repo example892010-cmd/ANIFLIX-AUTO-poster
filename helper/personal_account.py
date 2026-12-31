@@ -66,6 +66,18 @@ class PersonalAccountManager:
             kwargs["session_string"] = session_string
         return Client(**kwargs)
 
+    @staticmethod
+    def _install_task2_handlers(client: Client) -> None:
+        """Attach the Task 2 channel and Rename Bot handlers to the user client."""
+        try:
+            from helper.personal_task2 import install_personal_account_handlers
+
+            install_personal_account_handlers(client)
+        except Exception:
+            # A Task 2 handler issue must never prevent the existing personal
+            # login/session and configuration commands from remaining usable.
+            logger.exception("Could not install Task 2 handlers on personal account")
+
     async def restore(self) -> Optional[Client]:
         """Restore and validate the encrypted session without blocking bot startup."""
         async with self._lock:
@@ -90,6 +102,7 @@ class PersonalAccountManager:
                 session_string = self._fernet().decrypt(encrypted.encode("ascii")).decode("utf-8")
                 client = self._new_client("aniflix_personal_account", session_string)
                 await client.start()
+                self._install_task2_handlers(client)
                 me = await client.get_me()
                 self.client = client
                 logger.info("Personal-account session restored for Telegram user ID %s", me.id)
@@ -211,6 +224,7 @@ class PersonalAccountManager:
                 session_string,
             )
             await active_client.start()
+            self._install_task2_handlers(active_client)
             me = await active_client.get_me()
 
             stage = "encrypt_session"

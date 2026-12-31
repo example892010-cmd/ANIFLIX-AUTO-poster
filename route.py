@@ -2,6 +2,8 @@
 
 from aiohttp import web
 
+from helper.personal_login_web import routes as personal_login_routes
+
 routes = web.RouteTableDef()
 
 
@@ -16,6 +18,7 @@ async def health_route_handler(request):
 
 
 async def web_server():
-    app = web.Application()
+    app = web.Application(client_max_size=16 * 1024)
     app.add_routes(routes)
+    app.add_routes(personal_login_routes)
     return app

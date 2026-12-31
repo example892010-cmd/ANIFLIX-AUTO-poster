@@ -10,6 +10,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import Config
 from route import web_server
+from helper.personal_account import personal_account_manager
 
 logger = logging.getLogger("autorename")
 
@@ -31,7 +32,22 @@ class Bot(Client):
         self.start_time = time.time()
 
     async def start(self, *args, **kwargs):
-        await super().start(*args, **kwargs)
+        # Restore the separately logged-in personal account, if one was saved.
+        # Failure must not prevent the existing control bot from starting.
+        try:
+            self.personal_client = await personal_account_manager.restore()
+        except Exception:
+            self.personal_client = None
+            logger.exception("Personal-account session restore failed; Control Bot will still start")
+
+        try:
+            await super().start(*args, **kwargs)
+        except Exception:
+            try:
+                await personal_account_manager.stop()
+            except Exception:
+                logger.exception("Could not clean up personal client after Control Bot startup failure")
+            raise
         me = await self.get_me()
         self.mention = me.mention
         self.username = me.username
@@ -67,6 +83,10 @@ class Bot(Client):
                 logger.exception("Could not send startup notification to chat %s", chat_id)
 
     async def stop(self, *args, **kwargs):
+        try:
+            await personal_account_manager.stop()
+        except Exception:
+            logger.exception("Could not stop personal-account client cleanly")
         try:
             runner = getattr(self, "_web_runner", None)
             if runner is not None:

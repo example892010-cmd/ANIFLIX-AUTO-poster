@@ -41,6 +41,15 @@ class Config:
     API_HASH = os.environ.get("API_HASH", "").strip()
     BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
+    # Owner-only personal Telegram account login.
+    OWNER_ID = _optional_int("OWNER_ID")
+    PERSONAL_SESSION_ENCRYPTION_KEY = os.environ.get(
+        "PERSONAL_SESSION_ENCRYPTION_KEY", ""
+    ).strip()
+    PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip()
+    RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    RENDER_EXTERNAL_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+
     # MongoDB connection. DB_URL must be set in the hosting environment.
     DB_NAME = os.environ.get("DB_NAME", "autorenamebot").strip() or "autorenamebot"
     DB_URL = os.environ.get("DB_URL", "").strip()

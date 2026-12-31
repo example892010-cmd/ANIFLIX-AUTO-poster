@@ -13,14 +13,14 @@ from helper.file_names import sanitize_filename, source_basename
 _FIELD_RE = re.compile(r"\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}")
 _SEASON_EPISODE_PATTERNS = (
     re.compile(
-        r"(?i)\bS(?:eason)?[ ._-]*(\d{1,2})[ ._-]*E(?:P|pisode)?[ ._-]*(\d{1,6})(?:\s*[-–]\s*(\d{1,6}))?\b"
+        r"(?i)(?<![A-Za-z0-9])S(?:eason)?[ ._-]*(\d{1,2})[ ._-]*E(?:P|pisode)?[ ._-]*(\d{1,6})(?:\s*[-–]\s*(\d{1,6}))?(?![A-Za-z0-9])"
     ),
     re.compile(
-        r"(?i)\bSeason[ ._-]*(\d{1,2})[ ._-]*Episode[ ._-]*(\d{1,6})(?:\s*[-–]\s*(\d{1,6}))?\b"
+        r"(?i)(?<![A-Za-z0-9])Season[ ._-]*(\d{1,2})[ ._-]*Episode[ ._-]*(\d{1,6})(?:\s*[-–]\s*(\d{1,6}))?(?![A-Za-z0-9])"
     ),
 )
 _EPISODE_PATTERN = re.compile(
-    r"(?i)\b(?:Episode|EP|E)[ ._-]*(\d{1,6})(?:\s*[-–]\s*(\d{1,6}))?\b"
+    r"(?i)(?<![A-Za-z0-9])(?:Episode|EP|E)[ ._-]*(\d{1,6})(?:\s*[-–]\s*(\d{1,6}))?(?![A-Za-z0-9])"
 )
 _QUALITY_PATTERN = re.compile(
     r"(?i)(?<![A-Za-z0-9])(2160p|1440p|1080p|720p|480p|360p|240p|8k|4k|2k|"
@@ -89,15 +89,25 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
 
     # In common release names, the title and episode precede the quality tag;
     # text following the quality tag is usually the release group.
+    quality_end = quality_match.end() if quality_match else len(stem)
     if quality_match:
         title_source = stem[:quality_match.start()]
-        group_source = stem[quality_match.end():]
+        group_source = stem[quality_end:]
     else:
         title_source = stem
         group_source = ""
 
     if episode_match:
-        title_source = title_source[:episode_match.start()] + " " + title_source[episode_match.end():]
+        if episode_match.start() < len(title_source):
+            title_source = (
+                title_source[:episode_match.start()]
+                + " "
+                + title_source[episode_match.end():]
+            )
+        elif episode_match.start() >= quality_end:
+            rel_start = episode_match.start() - quality_end
+            rel_end = episode_match.end() - quality_end
+            group_source = group_source[:rel_start] + " " + group_source[rel_end:]
 
     # Remove known ancillary tags in case they occur before the quality token.
     for match in (codec_match, audio_match, subtitle_match, special_match):
@@ -115,15 +125,21 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
 
     title = _clean_part(title_source)
     for match in (codec_match, audio_match, subtitle_match, special_match):
-        if match and match.start() >= (quality_match.end() if quality_match else len(stem)):
-            group_source = group_source.replace(match.group(0), " ")
+        if match and match.start() >= quality_end:
+            group_source = group_source.replace(match.group(0), " ", 1)
     release_group = _clean_part(group_source)
     # If there was no title before the quality tag (unusual ordering), fall back
     # to the whole stem with all recognized metadata removed.
     if not title:
         fallback = stem
-        for pattern in (_QUALITY_PATTERN, _EPISODE_PATTERN, _CODEC_PATTERN,
-                        _AUDIO_PATTERN, _SUBTITLE_PATTERN, _SPECIAL_PATTERN):
+        for pattern in (
+            _QUALITY_PATTERN,
+            _EPISODE_PATTERN,
+            _CODEC_PATTERN,
+            _AUDIO_PATTERN,
+            _SUBTITLE_PATTERN,
+            _SPECIAL_PATTERN,
+        ):
             fallback = pattern.sub(" ", fallback)
         for pattern in _SEASON_EPISODE_PATTERNS:
             fallback = pattern.sub(" ", fallback)

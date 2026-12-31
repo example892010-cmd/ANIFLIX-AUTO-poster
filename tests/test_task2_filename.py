@@ -47,3 +47,28 @@ def test_replaces_all_supported_metadata_fields():
     assert "Dual Audio" in result
     assert "Eng Sub" in result
     assert "GroupX" in result
+
+
+def test_parses_and_renders_naruto_shippuden_tamil_exactly():
+    source = (
+        "Naruto Shippuden Tamil - S19E408 [Tamil] "
+        "480p @Toonworld4all_Tamil.mkv"
+    )
+    fields = parse_task2_filename(source)
+
+    # Keep the Tamil suffix that is genuinely part of the title, but do not
+    # append the bracketed [Tamil] release/audio tag to the title again.
+    assert fields["title"] == "Naruto Shippuden Tamil"
+    assert fields["season"] == "19"
+    assert fields["episode"] == "408"
+    assert fields["quality"].lower() == "480p"
+
+    result = render_task2_filename(
+        source,
+        "@ANIFLIXANIMETAMIL -  {title} S{season} Ep{episode} "
+        "[{quality}] [Tamil].mkv",
+    )
+    assert result == (
+        "@ANIFLIXANIMETAMIL - Naruto Shippuden Tamil "
+        "S19 Ep408 [480p] [Tamil].mkv"
+    )

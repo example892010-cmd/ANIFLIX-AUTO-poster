@@ -59,14 +59,24 @@ def _text_of(message) -> str:
     return str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
 
 
-def _media_quality(filename: str) -> str:
-    parsed = parse_task2_filename(filename)
+def _media_quality(filename: str, caption: str = "") -> str:
+    """Detect supported quality from the real filename, with caption fallback.
+
+    Some Telegram uploads expose a generic file_name while the resolution is
+    written in the caption. Accept the common spaced/Unicode-p variants too.
+    """
+    combined = f"{filename or ''}\n{caption or ''}"
+    parsed = parse_task2_filename(filename or combined)
     quality = str(parsed.get("quality") or "").lower()
-    return quality if quality in QUALITY_ORDER else ""
+    if quality in QUALITY_ORDER:
+        return quality
+    for candidate in QUALITY_ORDER:
+        if _QUALITY_ALIASES[candidate].search(combined):
+            return candidate
+    return ""
 
 
-def _file_identity(filename: str) -> tuple[str, str, str]:
-    fields = parse_task2_filename(filename)
+def _file_identity_from_fields(fields: dict[str, Any]) -> tuple[str, str, str]:
     return (
         normalize_anime_title(fields.get("title", "")),
         str(fields.get("season") or "XX").casefold(),
@@ -74,15 +84,47 @@ def _file_identity(filename: str) -> tuple[str, str, str]:
     )
 
 
+def _file_identity(filename: str) -> tuple[str, str, str]:
+    return _file_identity_from_fields(parse_task2_filename(filename))
+
+
+def _same_batch_identity(left, right) -> bool:
+    """Match quality variants even when one filename omits season/episode tags."""
+    left_title, left_season, left_episode = (list(left) + ["", "XX", "XX"])[:3]
+    right_title, right_season, right_episode = (list(right) + ["", "XX", "XX"])[:3]
+    left_title = re.sub(r"[^a-z0-9]+", " ", str(left_title).casefold()).strip()
+    right_title = re.sub(r"[^a-z0-9]+", " ", str(right_title).casefold()).strip()
+    if left_title and right_title and left_title != right_title:
+        # Allow minor release-label/title differences, but don't combine clearly
+        # different anime batches.
+        if min(len(left_title), len(right_title)) < 8 or SequenceMatcher(None, left_title, right_title).ratio() < 0.86:
+            return False
+    if left_season not in (None, "", "xx") and right_season not in (None, "", "xx"):
+        if str(left_season).casefold() != str(right_season).casefold():
+            return False
+    if left_episode not in (None, "", "xx") and right_episode not in (None, "", "xx"):
+        if str(left_episode).casefold() != str(right_episode).casefold():
+            return False
+    return True
+
+
 def _item_for_message(message) -> Optional[dict[str, Any]]:
     filename = _media_filename(message)
     if not filename:
         return None
-    quality = _media_quality(filename)
+    caption = str(getattr(message, "caption", None) or "")
+    quality = _media_quality(filename, caption)
     if not quality:
         logger.info("Task 3 ignored file without a supported 480p/720p/1080p quality: %s", filename)
         return None
     fields = parse_task2_filename(filename)
+    caption_fields = parse_task2_filename(caption) if caption else {}
+    # Prefer caption metadata only when the Telegram filename itself is generic.
+    filename_title = str(fields.get("title") or "").strip()
+    generic_stem = Path(filename).stem.casefold() in {"video", "document", "file", "telegram_file"}
+    if caption_fields.get("title") and (not filename_title or generic_stem):
+        fields = caption_fields
+    identity = _file_identity_from_fields(fields)
     return {
         "source_message_id": int(message.id),
         "source_filename": filename,
@@ -90,6 +132,7 @@ def _item_for_message(message) -> Optional[dict[str, Any]]:
         "title": fields.get("title") or Path(filename).stem,
         "season": fields.get("season") or "XX",
         "episode": fields.get("episode") or "XX",
+        "batch_identity": identity,
         "generated_filename": None,
         "document_selected": False,
         "output_message_id": None,
@@ -350,8 +393,14 @@ async def handle_anime_file(client, message) -> None:
                 if len(items) >= MAX_BATCH_FILES:
                     logger.info("Task 3 ignored an extra source file because the three-file batch is full")
                     return
-                if list(_file_identity(item["source_filename"])) != list(state.get("batch_identity") or []):
-                    logger.info("Task 3 ignored a file that does not match the current anime/season/episode batch")
+                if not _same_batch_identity(
+                    items[0].get("batch_identity") or _file_identity(items[0]["source_filename"]),
+                    item.get("batch_identity") or _file_identity(item["source_filename"]),
+                ):
+                    logger.warning(
+                        "Task 3 ignored file %s because its anime/episode identity does not match the active batch: first=%s incoming=%s",
+                        item["source_filename"], state.get("batch_identity"), _file_identity(item["source_filename"]),
+                    )
                     return
                 if any(existing.get("quality") == item["quality"] for existing in items):
                     logger.info("Task 3 ignored a duplicate %s source quality", item["quality"])
@@ -463,6 +512,36 @@ def _document_button_position(message):
     return None
 
 
+async def _send_getlinkauto_once(client, state: dict[str, Any]) -> dict[str, Any]:
+    """Send /getlinkauto exactly once, immediately after the first Document click."""
+    latest = await _get_state()
+    if not latest or latest.get("task_id") != state.get("task_id"):
+        return state
+    if latest.get("getlinkauto_attempted") or latest.get("getlinkauto_sent"):
+        return latest
+
+    # Persist the one-shot claim before sending so concurrent button updates
+    # cannot issue the command more than once.
+    latest["getlinkauto_attempted"] = True
+    latest["getlinkauto_attempted_at"] = datetime.now(timezone.utc)
+    await _save_state(latest)
+    try:
+        command_message = await client.send_message(int(latest["source_chat_id"]), "/getlinkauto")
+    except Exception as exc:
+        latest["getlinkauto_failed"] = True
+        latest["getlinkauto_error"] = type(exc).__name__
+        await _save_state(latest)
+        logger.exception("Task 3 one-time /getlinkauto send failed after first Document selection")
+        return latest
+
+    latest["getlinkauto_sent"] = True
+    latest["getlinkauto_message_id"] = int(getattr(command_message, "id", 0) or 0)
+    latest["getlinkauto_sent_at"] = datetime.now(timezone.utc)
+    await _save_state(latest)
+    logger.info("Task 3 sent /getlinkauto once after the first Document selection")
+    return latest
+
+
 async def _finish_document_selection(client, state, index: int) -> None:
     items = list(state.get("items") or [])
     if index >= len(items):
@@ -471,6 +550,14 @@ async def _finish_document_selection(client, state, index: int) -> None:
     items[index]["document_selected_at"] = datetime.now(timezone.utc)
     state["items"] = items
     state["selected_count"] = sum(1 for item in items if item.get("document_selected"))
+    await _save_state(state)
+
+    # The user requires one /getlinkauto command after the first Document
+    # selection and before the next source file is forwarded. It is never sent
+    # once per resolution.
+    if state["selected_count"] == 1:
+        state = await _send_getlinkauto_once(client, state)
+        items = list(state.get("items") or [])
 
     next_index = index + 1
     if next_index < len(items):
@@ -483,29 +570,17 @@ async def _finish_document_selection(client, state, index: int) -> None:
     if state["selected_count"] < MAX_BATCH_FILES:
         state["phase"] = "awaiting_more_files"
         await _save_state(state)
-        logger.info("Task 3 selected Document for %s file(s); waiting for the next source upload", state["selected_count"])
+        logger.info(
+            "Task 3 selected Document for %s file(s); waiting for the next source upload (getlinkauto_attempted=%s)",
+            state["selected_count"], bool(state.get("getlinkauto_attempted")),
+        )
         return
 
-    # All three selections completed: send /getlinkauto automatically to the
-    # configured Anime File Channel using the logged-in personal account.
-    # Mark the state as ready before sending the command so an immediate
-    # Rename Bot response cannot race ahead of the waiting-output listener.
+    # The one-time /getlinkauto command was already sent after the first
+    # Document selection. Now wait for the three actual completed outputs.
     state["phase"] = "waiting_outputs"
-    state["getlinkauto_sending"] = True
-    state["getlinkauto_sent_at"] = datetime.now(timezone.utc)
     await _save_state(state)
-    try:
-        command_message = await client.send_message(int(state["source_chat_id"]), "/getlinkauto")
-    except Exception as exc:
-        state["phase"] = "getlinkauto_failed"
-        state["last_error"] = type(exc).__name__
-        await _save_state(state)
-        logger.exception("Task 3 could not automatically send /getlinkauto to Anime File Channel")
-        return
-    state["getlinkauto_message_id"] = int(getattr(command_message, "id", 0) or 0)
-    state["getlinkauto_sending"] = False
-    await _save_state(state)
-    logger.info("Task 3 sent /getlinkauto after all three Document selections")
+    logger.info("Task 3 completed all three Document selections; waiting for output documents")
 
 
 async def _handle_document_selection(client, message, state) -> bool:

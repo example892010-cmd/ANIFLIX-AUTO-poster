@@ -43,6 +43,7 @@ _QUALITY_ALIASES = {
 }
 _PERCENT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%")
 _DONE_RE = re.compile(r"(?i)(\d+)\s*/\s*(\d+)\s*Done")
+_SELECT_OUTPUT_TYPE_RE = re.compile(r"(?i)\bSelect\s+The\s+Output\s+File\s+Type\b")
 _DOCUMENT_LABEL_RE = re.compile(r"(?i)(?:^|[\s\[\(\|•\-–—:]+)(?:doc|document)(?:[\s\]\)\|•\-–—:]+|$)")
 _VIDEO_LABEL_RE = re.compile(r"(?i)(?:^|[\s\[\(\|•\-–—:]+)(?:vid|video)(?:[\s\]\)\|•\-–—:]+|$)")
 
@@ -523,10 +524,18 @@ def _is_document_button_label(raw_label: str) -> bool:
     label = str(raw_label or "").strip()
     if not label:
         return False
-    # Explicitly reject Video buttons even if combined labels exist.
     if _VIDEO_LABEL_RE.search(label):
         return False
     return bool(_DOCUMENT_LABEL_RE.search(label) or label.casefold() in {"document", "doc", "📄 document", "📁 document"})
+
+
+def _first_inline_button_position(message) -> Optional[tuple[int, int]]:
+    """Return (0, 0) when the message has at least one inline button."""
+    markup = getattr(message, "reply_markup", None)
+    inline_rows = getattr(markup, "inline_keyboard", None) or []
+    if inline_rows and len(inline_rows[0]) > 0:
+        return 0, 0
+    return None
 
 
 def _document_button_position(message) -> Optional[tuple[int, int]]:
@@ -547,6 +556,15 @@ def _document_button_position(message) -> Optional[tuple[int, int]]:
             if _is_document_button_label(label):
                 return row_index, column_index
     return None
+
+
+def _target_button_position(message) -> Optional[tuple[int, int]]:
+    """Click the first inline button on 'Select The Output File Type'; else Document."""
+    if _SELECT_OUTPUT_TYPE_RE.search(_text_of(message)):
+        first_inline = _first_inline_button_position(message)
+        if first_inline is not None:
+            return first_inline
+    return _document_button_position(message)
 
 
 async def _send_getlinkauto_once(client, state: dict[str, Any]) -> dict[str, Any]:
@@ -620,7 +638,7 @@ async def _finish_document_selection(client, state, index: int) -> None:
 
 
 async def _retry_document_selection_loop(client, task_id: str, index: int, chat_id: int, message_id: int) -> None:
-    """Safely poll for the Document button when the Rename Bot displays it late."""
+    """Safely poll for the target button when the Rename Bot displays it late."""
     try:
         for _attempt in range(6):
             await asyncio.sleep(2.0)
@@ -633,7 +651,6 @@ async def _retry_document_selection_loop(client, task_id: str, index: int, chat_
                     or int(latest.get("current_index", -1)) != index
                 ):
                     return
-                candidate = latest
             try:
                 refreshed = await client.get_messages(chat_id, message_id)
             except Exception:
@@ -642,7 +659,7 @@ async def _retry_document_selection_loop(client, task_id: str, index: int, chat_
                 refreshed = refreshed[0] if refreshed else None
             if refreshed is None:
                 continue
-            position = _document_button_position(refreshed)
+            position = _target_button_position(refreshed)
             if position is None:
                 continue
             async with _QUEUE_LOCK:
@@ -705,7 +722,7 @@ async def _handle_document_selection(client, message, state) -> bool:
         return False
 
     index = int(latest.get("current_index", 0))
-    position = _document_button_position(message)
+    position = _target_button_position(message)
     if position is None:
         if getattr(message, "reply_markup", None) is not None or int(getattr(message, "id", 0) or 0) > 0:
             _schedule_document_retry(client, latest, index, message)

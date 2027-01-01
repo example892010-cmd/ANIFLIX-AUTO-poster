@@ -347,37 +347,6 @@ async def _forward_source_item(client, state: dict[str, Any], index: int) -> boo
     return True
 
 
-async def cancel_all_tasks(bot_client=None) -> dict[str, Any]:
-    """Immediately cancel active Task 3 (and active Task 2 if present)."""
-    task3_result = await cancel_current_task(bot_client=bot_client)
-    task2_cancelled = False
-    try:
-        task2_col = _database()["anime_autopost_task2_state"]
-        t2_state = await task2_col.find_one({"_id": STATE_ID})
-        if t2_state and t2_state.get("active") and t2_state.get("phase") not in {"idle", "complete", "cancelled"}:
-            await task2_col.update_one(
-                {"_id": STATE_ID},
-                {
-                    "$set": {
-                        "active": False,
-                        "phase": "cancelled",
-                        "cancelled_at": datetime.now(timezone.utc),
-                        "updated_at": datetime.now(timezone.utc),
-                    }
-                },
-            )
-            task2_cancelled = True
-            logger.info("Task 3 /canceltask also cancelled active Task 2 state")
-    except Exception:
-        logger.exception("Task 3 /canceltask could not reset Task 2 state")
-
-    return {
-        "cancelled": bool(task3_result.get("cancelled") or task2_cancelled),
-        "task3": task3_result,
-        "task2_cancelled": task2_cancelled,
-    }
-
-
 async def handle_canceltask_command(client, message) -> None:
     """Handle /canceltask sent in the configured Anime File Channel."""
     try:
@@ -409,10 +378,10 @@ async def handle_canceltask_command(client, message) -> None:
             except Exception:
                 bot_client = None
 
-        result = await cancel_all_tasks(bot_client=bot_client)
+        result = await cancel_current_task(bot_client=bot_client)
         if result.get("cancelled"):
-            title = html.escape(str((result.get("task3") or {}).get("title") or "active task"))
-            reply_text = f"🛑 Cancelled all active tasks immediately ({title})."
+            title = html.escape(str(result.get("title") or "active task"))
+            reply_text = f"🛑 Cancelled active task ({title})."
         else:
             reply_text = "ℹ️ No active task to cancel."
 
@@ -535,10 +504,6 @@ async def handle_anime_file(client, message) -> None:
                     state["current_index"] = dispatch
                     state["phase"] = "sending_file"
                 await _save_state(state)
-                logger.info(
-                    "Task 3 queued file %s (%s) into active batch (%s/%s)",
-                    len(items), item["quality"], len(items), MAX_BATCH_FILES,
-                )
 
         if dispatch is not None:
             await _forward_source_item(client, state, dispatch)

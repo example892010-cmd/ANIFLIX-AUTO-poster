@@ -34,6 +34,7 @@ QUALITY_ORDER = ("480p", "720p", "1080p")
 MAX_BATCH_FILES = 3
 _QUEUE_LOCK = asyncio.Lock()
 _PROGRESS_LOCK = asyncio.Lock()
+_DOCUMENT_RETRY_TASKS: dict[str, asyncio.Task] = {}
 
 _QUALITY_ALIASES = {
     "480p": re.compile(r"(?i)480\s*[pᴘ]"),
@@ -42,6 +43,8 @@ _QUALITY_ALIASES = {
 }
 _PERCENT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%")
 _DONE_RE = re.compile(r"(?i)(\d+)\s*/\s*(\d+)\s*Done")
+_DOCUMENT_LABEL_RE = re.compile(r"(?i)(?:^|[\s\[\(\|•\-–—:]+)(?:doc|document)(?:[\s\]\)\|•\-–—:]+|$)")
+_VIDEO_LABEL_RE = re.compile(r"(?i)(?:^|[\s\[\(\|•\-–—:]+)(?:vid|video)(?:[\s\]\)\|•\-–—:]+|$)")
 
 
 def _database():
@@ -101,8 +104,6 @@ def _same_batch_identity(left, right) -> bool:
     left_title = re.sub(r"[^a-z0-9]+", " ", str(left_title).casefold()).strip()
     right_title = re.sub(r"[^a-z0-9]+", " ", str(right_title).casefold()).strip()
     if left_title and right_title and left_title != right_title:
-        # Allow minor release-label/title differences, but don't combine clearly
-        # different anime batches.
         if min(len(left_title), len(right_title)) < 8 or SequenceMatcher(None, left_title, right_title).ratio() < 0.86:
             return False
     if left_season not in (None, "", "xx") and right_season not in (None, "", "xx"):
@@ -125,7 +126,6 @@ def _item_for_message(message) -> Optional[dict[str, Any]]:
         return None
     fields = parse_task2_filename(filename)
     caption_fields = parse_task2_filename(caption) if caption else {}
-    # Prefer caption metadata only when the Telegram filename itself is generic.
     filename_title = str(fields.get("title") or "").strip()
     generic_stem = Path(filename).stem.casefold() in {"video", "document", "file", "telegram_file"}
     if caption_fields.get("title") and (not filename_title or generic_stem):
@@ -143,6 +143,7 @@ def _item_for_message(message) -> Optional[dict[str, Any]]:
         "generated_filename": None,
         "document_selected": False,
         "output_message_id": None,
+        "forwarded_to_source": False,
     }
 
 
@@ -177,8 +178,6 @@ def parse_progress_payload(text: str) -> dict[str, Any]:
                     detail = next_line
             detail_lines[quality] = detail
 
-    # The first aggregate percentage appears before the per-quality rows in the
-    # supplied Rename Bot layout. Never substitute an invented timer percentage.
     first_quality_line = next(
         (
             i for i, line in enumerate(lines)
@@ -196,7 +195,6 @@ def parse_progress_payload(text: str) -> dict[str, Any]:
     done = int(done_match.group(1)) if done_match else None
     total = int(done_match.group(2)) if done_match else None
 
-    # Capture the optional encoder/uploader counter exactly as supplied.
     workload_match = re.search(r"(?i)(\d+\s*[×x]\s*Enc\s*\+\s*\d+\s*[×x]\s*Up)", summary_text)
     workload = workload_match.group(1) if workload_match else ""
     return {
@@ -249,7 +247,6 @@ def build_progress_post(state: dict[str, Any]) -> str:
     progress = state.get("progress_by_quality") or {}
     overall = state.get("overall_progress")
     if overall is None:
-        # Unreported qualities remain at 0 until Rename Bot supplies their values.
         overall = sum(float(progress.get(q, 0)) for q in QUALITY_ORDER) / len(QUALITY_ORDER)
     overall = max(0.0, min(100.0, float(overall)))
 
@@ -291,7 +288,7 @@ async def _get_state():
 
 async def _save_state(state: dict[str, Any]):
     document = dict(state)
-    document.pop("_id", None)  # MongoDB _id is immutable; it belongs in the filter only.
+    document.pop("_id", None)
     document["updated_at"] = datetime.now(timezone.utc)
     await _state_collection().update_one(
         {"_id": STATE_ID}, {"$set": document}, upsert=True
@@ -338,8 +335,6 @@ async def _forward_source_item(client, state: dict[str, Any], index: int) -> boo
     await _save_state(latest)
     logger.info("Task 3 forwarded file %s/%s to Rename Bot", index + 1, len(latest_items))
 
-    # Create the destination posts as soon as a task starts. Subsequent real
-    # Rename Bot percentages edit these same messages in place.
     await _publish_or_edit_progress(latest, client)
     return True
 
@@ -391,9 +386,6 @@ async def handle_anime_file(client, message) -> None:
         async with _QUEUE_LOCK:
             state = await _get_state()
             phase = (state or {}).get("phase")
-            if state and phase == "waiting_outputs":
-                logger.info("Task 3 ignored a new source upload while waiting for Rename Bot outputs")
-                return
             if state and phase not in {None, "complete", "idle", "cancelled"}:
                 if str(state.get("saved_batch_id") or "") != str(preset.get("_id") or ""):
                     logger.warning(
@@ -467,8 +459,6 @@ async def _handle_rename_prompt(client, message, settings, state) -> bool:
     if not original_filename:
         return False
     if not state or state.get("phase") != "awaiting_prompt":
-        # The bot may edit the original prompt to attach its Document/Video
-        # keyboard after the filename reply. Let the button handler inspect it.
         return False
 
     index = int(state.get("current_index", 0))
@@ -480,8 +470,6 @@ async def _handle_rename_prompt(client, message, settings, state) -> bool:
         logger.warning("Task 3 ignored prompt whose old filename does not match the active source file")
         return True
 
-    # Task 3 uses the exact filename saved for this anime batch and detected
-    # source quality. It must not regenerate, normalize, or alter the text.
     new_filename = str(items[index].get("generated_filename") or "")
     if not new_filename:
         logger.error("Task 3 has no exact saved filename for the active source quality")
@@ -531,24 +519,32 @@ async def _handle_rename_prompt(client, message, settings, state) -> bool:
     return True
 
 
-def _document_button_position(message):
-    """Find a Document button in either inline or normal reply keyboards."""
+def _is_document_button_label(raw_label: str) -> bool:
+    label = str(raw_label or "").strip()
+    if not label:
+        return False
+    # Explicitly reject Video buttons even if combined labels exist.
+    if _VIDEO_LABEL_RE.search(label):
+        return False
+    return bool(_DOCUMENT_LABEL_RE.search(label) or label.casefold() in {"document", "doc", "📄 document", "📁 document"})
+
+
+def _document_button_position(message) -> Optional[tuple[int, int]]:
+    """Find a Document button in inline or reply keyboards, never selecting Video."""
     markup = getattr(message, "reply_markup", None)
     inline_rows = getattr(markup, "inline_keyboard", None) or []
     for row_index, row in enumerate(inline_rows):
         for column_index, button in enumerate(row):
-            label = str(getattr(button, "text", "") or "").strip().casefold()
+            label = str(getattr(button, "text", "") or "")
             callback_data = getattr(button, "callback_data", None)
-            if re.search(r"\bdocument\b", label) and callback_data is not None:
+            if _is_document_button_label(label) and callback_data is not None:
                 return row_index, column_index
 
-    # A few Rename Bots use a ReplyKeyboardMarkup instead of inline callbacks.
-    # Message.click() also handles those buttons by sending their visible label.
     reply_rows = getattr(markup, "keyboard", None) or []
     for row_index, row in enumerate(reply_rows):
         for column_index, button in enumerate(row):
-            label = str(getattr(button, "text", "") or "").strip().casefold()
-            if re.search(r"\bdocument\b", label):
+            label = str(getattr(button, "text", "") or "")
+            if _is_document_button_label(label):
                 return row_index, column_index
     return None
 
@@ -561,8 +557,6 @@ async def _send_getlinkauto_once(client, state: dict[str, Any]) -> dict[str, Any
     if latest.get("getlinkauto_attempted") or latest.get("getlinkauto_sent"):
         return latest
 
-    # Persist the one-shot claim before sending so concurrent button updates
-    # cannot issue the command more than once.
     latest["getlinkauto_attempted"] = True
     latest["getlinkauto_attempted_at"] = datetime.now(timezone.utc)
     await _save_state(latest)
@@ -593,14 +587,9 @@ async def _finish_document_selection(client, state, index: int) -> None:
     state["selected_count"] = sum(1 for item in items if item.get("document_selected"))
     await _save_state(state)
 
-    # The user requires one /getlinkauto command after the first Document
-    # selection and before the next source file is forwarded. It is never sent
-    # once per resolution.
     if state["selected_count"] == 1:
         state = await _send_getlinkauto_once(client, state)
         if not state.get("getlinkauto_sent"):
-            # Do not forward another source file until the required one-shot
-            # command has actually been accepted by Telegram.
             state["phase"] = "getlinkauto_failed"
             state["last_error"] = "getlinkauto_send_failed"
             await _save_state(state)
@@ -625,38 +614,126 @@ async def _finish_document_selection(client, state, index: int) -> None:
         )
         return
 
-    # The one-time /getlinkauto command was already sent after the first
-    # Document selection. Now wait for the three actual completed outputs.
     state["phase"] = "waiting_outputs"
     await _save_state(state)
     logger.info("Task 3 completed all three Document selections; waiting for output documents")
 
 
+async def _retry_document_selection_loop(client, task_id: str, index: int, chat_id: int, message_id: int) -> None:
+    """Safely poll for the Document button when the Rename Bot displays it late."""
+    try:
+        for _attempt in range(6):
+            await asyncio.sleep(2.0)
+            async with _QUEUE_LOCK:
+                latest = await _get_state()
+                if (
+                    not latest
+                    or latest.get("task_id") != task_id
+                    or latest.get("phase") not in {"awaiting_document", "document_selection_failed"}
+                    or int(latest.get("current_index", -1)) != index
+                ):
+                    return
+                candidate = latest
+            try:
+                refreshed = await client.get_messages(chat_id, message_id)
+            except Exception:
+                refreshed = None
+            if isinstance(refreshed, (list, tuple)):
+                refreshed = refreshed[0] if refreshed else None
+            if refreshed is None:
+                continue
+            position = _document_button_position(refreshed)
+            if position is None:
+                continue
+            async with _QUEUE_LOCK:
+                latest = await _get_state()
+                if (
+                    not latest
+                    or latest.get("task_id") != task_id
+                    or latest.get("phase") not in {"awaiting_document", "document_selection_failed"}
+                    or int(latest.get("current_index", -1)) != index
+                ):
+                    return
+                latest["phase"] = "selecting_document"
+                latest["selection_message_id"] = int(message_id)
+                await _save_state(latest)
+            try:
+                await refreshed.click(position[0], position[1], timeout=20)
+            except Exception as exc:
+                async with _QUEUE_LOCK:
+                    latest = await _get_state()
+                    if latest and latest.get("task_id") == task_id and latest.get("phase") == "selecting_document":
+                        latest["phase"] = "awaiting_document"
+                        latest["last_error"] = type(exc).__name__
+                        await _save_state(latest)
+                logger.warning("Task 3 Document click retry failed (%s); will keep waiting", type(exc).__name__)
+                continue
+
+            async with _QUEUE_LOCK:
+                latest = await _get_state()
+                if latest and latest.get("task_id") == task_id and latest.get("phase") == "selecting_document":
+                    await _finish_document_selection(client, latest, index)
+            return
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        logger.exception("Task 3 Document button retry loop failed")
+    finally:
+        _DOCUMENT_RETRY_TASKS.pop(task_id, None)
+
+
+def _schedule_document_retry(client, state: dict[str, Any], index: int, message) -> None:
+    task_id = str(state.get("task_id") or "")
+    if not task_id:
+        return
+    existing = _DOCUMENT_RETRY_TASKS.get(task_id)
+    if existing and not existing.done():
+        return
+    chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or state.get("rename_bot_id") or 0)
+    message_id = int(getattr(message, "id", 0) or 0)
+    if not chat_id or not message_id:
+        return
+    _DOCUMENT_RETRY_TASKS[task_id] = asyncio.create_task(
+        _retry_document_selection_loop(client, task_id, index, chat_id, message_id)
+    )
+
+
 async def _handle_document_selection(client, message, state) -> bool:
-    if not state or state.get("phase") != "awaiting_document":
-        return False
-    position = _document_button_position(message)
-    if position is None:
-        return False
-    index = int(state.get("current_index", 0))
     async with _QUEUE_LOCK:
         latest = await _get_state()
-        if not latest or latest.get("phase") != "awaiting_document" or int(latest.get("current_index", -1)) != index:
+    if not latest or latest.get("phase") not in {"awaiting_document", "document_selection_failed"}:
+        return False
+
+    index = int(latest.get("current_index", 0))
+    position = _document_button_position(message)
+    if position is None:
+        if getattr(message, "reply_markup", None) is not None or int(getattr(message, "id", 0) or 0) > 0:
+            _schedule_document_retry(client, latest, index, message)
+        return False
+
+    async with _QUEUE_LOCK:
+        latest = await _get_state()
+        if (
+            not latest
+            or latest.get("phase") not in {"awaiting_document", "document_selection_failed"}
+            or int(latest.get("current_index", -1)) != index
+        ):
             return True
         latest["phase"] = "selecting_document"
         latest["selection_message_id"] = int(message.id)
         await _save_state(latest)
+
     try:
-        # Message.click() sends the callback for the actual Document button.
         await message.click(position[0], position[1], timeout=20)
     except Exception as exc:
         async with _QUEUE_LOCK:
             latest = await _get_state()
             if latest and latest.get("phase") == "selecting_document" and int(latest.get("selection_message_id", -1)) == int(message.id):
-                latest["phase"] = "document_selection_failed"
+                latest["phase"] = "awaiting_document"
                 latest["last_error"] = type(exc).__name__
                 await _save_state(latest)
-        logger.exception("Task 3 could not click the Document option on Rename Bot message %s", message.id)
+        _schedule_document_retry(client, latest or state, index, message)
+        logger.warning("Task 3 could not click Document on Rename Bot message %s (%s); retrying", message.id, type(exc).__name__)
         return True
 
     async with _QUEUE_LOCK:
@@ -725,8 +802,6 @@ async def _find_matching_saved_batch(item: dict[str, Any]) -> Optional[dict[str,
             continue
         matches.append(preset)
 
-    # Two batches with the same title/episode are ambiguous. Never guess which
-    # saved filename set should be used.
     if len(matches) != 1:
         if len(matches) > 1:
             logger.error(
@@ -762,8 +837,6 @@ async def _progress_targets(state) -> list[Any]:
             "title": {"$regex": "^" + re.escape(title) + "$", "$options": "i"}
         })
     if route is None and title:
-        # Older saved Anime Channel titles may omit trailing labels such as
-        # "Tamil" that are present in incoming filenames.
         try:
             cursor = routes.find({})
         except (AttributeError, TypeError):
@@ -788,11 +861,9 @@ async def _progress_targets(state) -> list[Any]:
             targets.append(_as_chat_target(target))
 
     if route:
-        # Anime-specific Anime Post channel.
         individual = route.get("individual_channel")
         if individual is not None and str(individual).strip():
             targets.append(_as_chat_target(individual))
-        # Also include any ongoing channels specifically assigned to this anime.
         ongoing = route.get("ongoing_channels") or (
             [route.get("ongoing_channel")] if route.get("ongoing_channel") else []
         )
@@ -819,8 +890,6 @@ async def _publish_or_edit_progress(state, personal_client=None) -> None:
     if not current_state or current_state.get("task_id") != state.get("task_id") or current_state.get("phase") == "cancelled":
         logger.debug("Task 3 skipped a progress publication because the task is no longer active")
         return
-    # Use the freshest persisted copy, including progress message IDs saved by a
-    # concurrent initial publication.
     state = current_state
     bot_client = getattr(personal_client, "_aniflix_bot_client", None) if personal_client else None
     if bot_client is None:
@@ -924,17 +993,19 @@ async def _handle_progress_message(client, message, state) -> bool:
             if payload.get("workload"):
                 latest["progress_workload"] = payload["workload"]
             await _save_state(latest)
-        # The cancel command takes the same lock order and marks the state
-        # cancelled before any subsequent progress callback may publish.
         current = await _get_state()
         if current and current.get("task_id") == latest.get("task_id") and current.get("phase") != "cancelled":
             await _publish_or_edit_progress(current, client)
     return True
 
 
-
 async def cancel_current_task(bot_client=None) -> dict[str, Any]:
     """Cancel the active Task 3 state and prevent any later handler from resuming it."""
+    for task_id, retry_task in list(_DOCUMENT_RETRY_TASKS.items()):
+        if retry_task and not retry_task.done():
+            retry_task.cancel()
+        _DOCUMENT_RETRY_TASKS.pop(task_id, None)
+
     async with _PROGRESS_LOCK:
         async with _QUEUE_LOCK:
             state = await _get_state()
@@ -972,12 +1043,11 @@ async def cancel_current_task(bot_client=None) -> dict[str, Any]:
     logger.info("Task 3 cancelled active task %r", title)
     return {"cancelled": True, "title": title, "progress_posts": len(posts)}
 
+
 def _expected_output_item(state, filename: str):
-    """Return the saved-quality slot only for an exact expected output filename."""
+    """Return the item slot for an exact expected output filename."""
     basename = Path(str(filename).replace("\\", "/")).name.casefold()
     for index, item in enumerate(state.get("items") or []):
-        if item.get("output_message_id"):
-            continue
         expected = str(item.get("generated_filename") or "")
         if not expected:
             continue
@@ -987,75 +1057,68 @@ def _expected_output_item(state, filename: str):
     return None
 
 
-async def _forward_verified_outputs(client, task_id: str) -> None:
-    """Forward outputs only after all three exact renamed filenames are present."""
-    while True:
-        latest = await _get_state()
-        if not latest or latest.get("task_id") != task_id or latest.get("phase") != "forwarding_outputs":
-            return
+async def _forward_single_output_locked(client, state: dict[str, Any], index: int, message_id: int) -> None:
+    """Forward one completed output document once and mark it forwarded."""
+    items = list(state.get("items") or [])
+    if index < 0 or index >= len(items):
+        return
+    item = items[index]
+    if item.get("forwarded_to_source"):
+        return
 
-        items = list(latest.get("items") or [])
-        qualities = {str(item.get("quality") or "") for item in items}
-        all_verified = (
-            len(items) == MAX_BATCH_FILES
-            and qualities == set(QUALITY_ORDER)
-            and all(item.get("generated_filename") and item.get("output_message_id") for item in items)
+    task_id = state.get("task_id")
+    source_chat_id = int(state["source_chat_id"])
+    rename_bot_id = int(state["rename_bot_id"])
+
+    try:
+        await client.forward_messages(
+            chat_id=source_chat_id,
+            from_chat_id=rename_bot_id,
+            message_ids=int(message_id),
         )
-        if not all_verified:
-            latest["phase"] = "waiting_outputs"
-            latest["last_error"] = "output_verification_incomplete"
+    except Exception as exc:
+        latest = await _get_state()
+        if latest and latest.get("task_id") == task_id and latest.get("phase") != "cancelled":
+            latest["last_error"] = type(exc).__name__
+            latest["failed_output_filename"] = item.get("generated_filename")
             await _save_state(latest)
-            logger.error("Task 3 refused to forward outputs because all three renamed qualities were not verified")
-            return
+        logger.exception("Task 3 could not forward renamed output %s", item.get("generated_filename"))
+        return
 
-        next_index = next((i for i, item in enumerate(items) if not item.get("forwarded_to_source")), None)
-        if next_index is None:
-            latest["phase"] = "complete"
-            latest["completed_at"] = datetime.now(timezone.utc)
-            latest["completed_output_filenames"] = [item.get("generated_filename") for item in items]
-            await _save_state(latest)
-            logger.info("Task 3 verified and forwarded all three renamed quality files")
-            return
+    latest = await _get_state()
+    if not latest or latest.get("task_id") != task_id or latest.get("phase") == "cancelled":
+        return
+    latest_items = list(latest.get("items") or [])
+    if index >= len(latest_items):
+        return
+    latest_items[index]["output_message_id"] = int(message_id)
+    latest_items[index]["forwarded_to_source"] = True
+    latest_items[index]["forwarded_to_source_at"] = datetime.now(timezone.utc)
+    latest["items"] = latest_items
 
-        item = items[next_index]
-        try:
-            await client.forward_messages(
-                chat_id=int(latest["source_chat_id"]),
-                from_chat_id=int(latest["rename_bot_id"]),
-                message_ids=int(item["output_message_id"]),
-            )
-        except Exception as exc:
-            current = await _get_state()
-            if current and current.get("task_id") == task_id and current.get("phase") == "forwarding_outputs":
-                current["phase"] = "output_forward_failed"
-                current["last_error"] = type(exc).__name__
-                current["failed_output_filename"] = item.get("generated_filename")
-                await _save_state(current)
-            logger.exception("Task 3 could not forward verified output %s", item.get("generated_filename"))
-            return
+    forwarded = list(latest.get("outputs_forwarded") or [])
+    name = str(item.get("generated_filename") or "")
+    if name:
+        forwarded.append(name)
+    latest["outputs_forwarded"] = forwarded
 
-        # Re-read before committing so /canceltask can stop the remaining items.
-        current = await _get_state()
-        if not current or current.get("task_id") != task_id or current.get("phase") != "forwarding_outputs":
-            logger.info("Task 3 stopped output forwarding because the task was cancelled or replaced")
-            return
-        current_items = list(current.get("items") or [])
-        if next_index >= len(current_items):
-            return
-        current_items[next_index]["forwarded_to_source"] = True
-        current_items[next_index]["forwarded_to_source_at"] = datetime.now(timezone.utc)
-        current["items"] = current_items
-        forwarded = list(current.get("outputs_forwarded") or [])
-        forwarded.append(str(item.get("generated_filename") or ""))
-        current["outputs_forwarded"] = forwarded
-        await _save_state(current)
+    expected_total = MAX_BATCH_FILES if len(latest_items) >= MAX_BATCH_FILES else len(latest_items)
+    all_forwarded = (
+        len(latest_items) >= expected_total
+        and all(bool(entry.get("forwarded_to_source")) for entry in latest_items)
+        and latest.get("phase") in {"waiting_outputs", "awaiting_more_files", "awaiting_document", "sending_file", "awaiting_prompt"}
+        and len(latest_items) == MAX_BATCH_FILES
+    )
+    if all_forwarded:
+        latest["phase"] = "complete"
+        latest["completed_at"] = datetime.now(timezone.utc)
+        latest["completed_output_filenames"] = [entry.get("generated_filename") for entry in latest_items]
+
+    await _save_state(latest)
+    logger.info("Task 3 forwarded renamed document %s to channel %s", name, source_chat_id)
 
 
-async def _handle_output_document(client, message, state) -> bool:
-    if not state or state.get("phase") not in {"waiting_outputs", "forwarding_outputs", "output_forward_failed", "complete"}:
-        return False
-    # Only completed Document outputs count. A video/audio message must never
-    # satisfy a saved output slot, even if its visible filename matches.
+async def _handle_output_document(client, message, _stale_state) -> bool:
     media_document = getattr(message, "document", None)
     if media_document is None:
         return False
@@ -1063,52 +1126,45 @@ async def _handle_output_document(client, message, state) -> bool:
     if not filename:
         return False
     filename = Path(str(filename).replace("\\", "/")).name
-    index = _expected_output_item(state, filename)
-    if index is None:
-        logger.info("Task 3 ignored Rename Bot media that did not match a saved output filename: %s", filename)
-        return True
-    if int(message.id) in {int(value) for value in state.get("seen_output_message_ids", [])}:
-        return True
+    msg_id = int(getattr(message, "id", 0) or 0)
+    if msg_id <= 0:
+        return False
 
-    should_forward = False
     async with _QUEUE_LOCK:
         latest = await _get_state()
-        if not latest or latest.get("task_id") != state.get("task_id") or latest.get("phase") != "waiting_outputs":
+        if not latest or latest.get("phase") in {None, "idle", "cancelled"}:
+            return False
+
+        seen_ids = {int(value) for value in (latest.get("seen_output_message_ids") or [])}
+        if msg_id in seen_ids:
             return True
+
+        index = _expected_output_item(latest, filename)
+        if index is None:
+            logger.info("Task 3 ignored Rename Bot document not matching a saved output filename: %s", filename)
+            return False
+
         latest_items = list(latest.get("items") or [])
-        if index >= len(latest_items) or latest_items[index].get("output_message_id"):
+        if index >= len(latest_items):
             return True
-        # Record receipt only. Do not forward the file yet: all three renamed
-        # quality outputs must be present and verified first.
-        latest_items[index]["output_message_id"] = int(message.id)
+
+        already_forwarded = bool(latest_items[index].get("forwarded_to_source"))
+        seen_list = list(latest.get("seen_output_message_ids") or [])
+        seen_list.append(msg_id)
+        latest["seen_output_message_ids"] = seen_list
+
+        if already_forwarded:
+            await _save_state(latest)
+            logger.info("Task 3 ignored duplicate output document %s (message %s)", filename, msg_id)
+            return True
+
+        latest_items[index]["output_message_id"] = msg_id
         latest_items[index]["output_filename"] = filename
         latest_items[index]["output_received_at"] = datetime.now(timezone.utc)
         latest["items"] = latest_items
-        seen = list(latest.get("seen_output_message_ids") or [])
-        seen.append(int(message.id))
-        latest["seen_output_message_ids"] = seen
-
-        qualities = {str(item.get("quality") or "") for item in latest_items}
-        all_verified = (
-            len(latest_items) == MAX_BATCH_FILES
-            and qualities == set(QUALITY_ORDER)
-            and all(item.get("generated_filename") and item.get("output_message_id") for item in latest_items)
-        )
-        if all_verified:
-            latest["phase"] = "forwarding_outputs"
-            latest["outputs_verified_at"] = datetime.now(timezone.utc)
-            should_forward = True
         await _save_state(latest)
 
-    if should_forward:
-        await _forward_verified_outputs(client, str(state.get("task_id")))
-    else:
-        logger.info(
-            "Task 3 verified renamed output %s (%s/%s); waiting for every expected quality before forwarding",
-            filename,
-            sum(1 for item in (await _get_state() or {}).get("items", []) if item.get("output_message_id")),
-            MAX_BATCH_FILES,
-        )
+        await _forward_single_output_locked(client, latest, index, msg_id)
     return True
 
 
@@ -1134,8 +1190,6 @@ async def handle_rename_bot_message(client, message) -> None:
         handled_progress = await _handle_progress_message(client, message, state)
         if not handled_progress and ("progress" in _text_of(message).casefold() or "%" in _text_of(message)):
             logger.debug("Task 3 ignored non-matching Rename Bot status message %s", message.id)
-        # Progress/status text never qualifies as an output; only a media
-        # attachment with a matching generated filename is forwarded.
         await _handle_output_document(client, message, state)
     except Exception:
         logger.exception("Task 3 Rename Bot message handler failed")
@@ -1148,8 +1202,6 @@ def install_personal_task3_handlers(client) -> bool:
     from pyrogram import filters
     from pyrogram.handlers import MessageHandler, EditedMessageHandler
 
-    # Run before Task 2's group-50 handlers. Task 2 checks this active state and
-    # stands aside when a saved Task 3 batch owns the source/Rename Bot flow.
     client.add_handler(MessageHandler(handle_anime_file, filters.channel), group=49)
     client.add_handler(MessageHandler(handle_rename_bot_message, filters.private), group=49)
     client.add_handler(EditedMessageHandler(handle_rename_bot_message, filters.private), group=49)

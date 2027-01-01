@@ -19,7 +19,6 @@ from helper.database import codeflixbots
 logger = logging.getLogger(__name__)
 
 
-
 class PersonalAccountManager:
     COLLECTION_NAME = "personal_account_sessions"
     DOCUMENT_ID = "primary"
@@ -255,6 +254,7 @@ class PersonalAccountManager:
                 session_string,
             )
             await active_client.start()
+            await self._prime_peer_cache(active_client)
             self._install_task2_handlers(active_client)
             if self.bot_client is not None:
                 active_client._aniflix_bot_client = self.bot_client

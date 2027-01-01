@@ -1,25 +1,29 @@
-"""Task 2: forward one Anime File Channel upload to Rename Bot and answer its prompt.
-
-No media download, file editing, document-button selection, output monitoring,
-or publishing is performed by this module.
+"""Task 2: forward Anime File Channel uploads to Rename Bot, select Document,
+send /getlinkauto once after the first selection, and forward completed outputs.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from helper.task2_filename import render_task2_filename
+from helper.task2_filename import parse_task2_filename, render_task2_filename
 
 logger = logging.getLogger(__name__)
 SETTINGS_COLLECTION = "anime_autopost_settings"
 STATE_COLLECTION = "anime_autopost_task2_state"
 STATE_ID = "primary"
+_QUEUE_LOCK = asyncio.Lock()
 
 _PROMPT_HEADER_RE = re.compile(r"(?is)Please\s+Enter\s+New\s+Filename\s*\.{3}")
 _OLD_NAME_RE = re.compile(r"(?im)^\s*Old\s+File\s+Name\s*:-\s*(.+?)\s*$")
+_SELECT_OUTPUT_TYPE_RE = re.compile(r"(?i)\bSelect\s+The\s+Output\s+File\s+Type\b")
+_DOCUMENT_LABEL_RE = re.compile(r"(?i)(?:^|[\s\[\(\|•\-–—:]+)(?:doc|document)(?:[\s\]\)\|•\-–—:]+|$)")
+_VIDEO_LABEL_RE = re.compile(r"(?i)(?:^|[\s\[\(\|•\-–—:]+)(?:vid|video)(?:[\s\]\)\|•\-–—:]+|$)")
+_RES_P_RE = re.compile(r"(?<![A-Za-z0-9])(\d{2,4}[pP])(?![A-Za-z0-9])")
 
 
 def extract_old_filename_prompt(text: str) -> Optional[str]:
@@ -48,6 +52,10 @@ def _state():
     return _database()[STATE_COLLECTION]
 
 
+def _text_of(message) -> str:
+    return str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
+
+
 def _media_filename(message) -> Optional[str]:
     for attribute in ("document", "video", "audio", "animation"):
         media = getattr(message, attribute, None)
@@ -55,8 +63,6 @@ def _media_filename(message) -> Optional[str]:
             value = getattr(media, "file_name", None)
             if value:
                 return Path(str(value).replace("\\", "/")).name
-            # Keep a useful marker for media without an exposed filename; the
-            # Rename Bot prompt remains the authoritative original filename.
             unique_id = getattr(media, "file_unique_id", None)
             return f"telegram_file_{unique_id}" if unique_id else None
     return None
@@ -66,6 +72,32 @@ def _same_filename(left: str, right: str) -> bool:
     return Path(str(left).replace("\\", "/")).name.casefold() == Path(
         str(right).replace("\\", "/")
     ).name.casefold()
+
+
+def _detect_quality(filename: str, caption: str = "") -> str:
+    parsed = parse_task2_filename(filename or "")
+    quality = str(parsed.get("quality") or "").strip()
+    if quality and quality.casefold() != "unknown":
+        return quality
+    for source in (filename or "", caption or ""):
+        match = _RES_P_RE.search(source)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _render_filename_with_fallback(original_filename: str, template: str, caption: str = "") -> str:
+    rendered = render_task2_filename(original_filename, template)
+    if not rendered:
+        return ""
+    quality = _detect_quality(original_filename, caption)
+    if quality:
+        # Replace [Unknown] or Unknown quality token if quality was detected
+        # in the caption or missed by default quality extraction.
+        rendered = re.sub(r"(?i)\[\s*unknown\s*\]", f"[{quality}]", rendered)
+        if "unknown" in parse_task2_filename(original_filename).get("quality", "").casefold():
+            rendered = re.sub(r"(?i)(?<![A-Za-z0-9])unknown(?![A-Za-z0-9])", quality, rendered)
+    return rendered
 
 
 async def _task3_owns_workflow() -> bool:
@@ -79,8 +111,19 @@ async def _task3_owns_workflow() -> bool:
         return False
 
 
+async def _get_state() -> Optional[dict[str, Any]]:
+    return await _state().find_one({"_id": STATE_ID})
+
+
+async def _save_state(doc: dict[str, Any]) -> None:
+    payload = dict(doc)
+    payload.pop("_id", None)
+    payload["updated_at"] = datetime.now(timezone.utc)
+    await _state().update_one({"_id": STATE_ID}, {"$set": payload}, upsert=True)
+
+
 async def handle_anime_file(client, message) -> None:
-    """Forward exactly one new file message if Task 2 is currently idle."""
+    """Forward one new file message when Task 2 is idle."""
     try:
         settings = await _settings().find_one({"_id": "primary"})
         if not settings:
@@ -99,6 +142,7 @@ async def handle_anime_file(client, message) -> None:
         source_filename = _media_filename(message)
         if not source_filename:
             return
+        caption = str(getattr(message, "caption", None) or "")
 
         state = _state()
         await state.update_one(
@@ -106,31 +150,33 @@ async def handle_anime_file(client, message) -> None:
             {"$setOnInsert": {"active": False, "phase": "idle"}},
             upsert=True,
         )
-        claim = await state.update_one(
-            {
+        async with _QUEUE_LOCK:
+            current = await _get_state()
+            if current and current.get("active") and current.get("phase") not in {None, "idle", "complete", "forward_failed"}:
+                logger.info(
+                    "Task 2 ignored channel file message %s because another file is active (%s)",
+                    getattr(message, "id", "unknown"),
+                    current.get("phase"),
+                )
+                return
+            if current and int(current.get("last_source_message_id", -1)) == int(message.id):
+                return
+
+            new_state = {
                 "_id": STATE_ID,
-                "active": False,
-                "last_source_message_id": {"$ne": int(message.id)},
-            },
-            {
-                "$set": {
-                    "active": True,
-                    "phase": "awaiting_prompt",
-                    "source_chat_id": int(source_chat_id),
-                    "source_message_id": int(message.id),
-                    "source_filename": source_filename,
-                    "rename_bot_id": int(rename_bot_id),
-                    "started_at": datetime.now(timezone.utc),
-                    "last_source_message_id": int(message.id),
-                }
-            },
-        )
-        if getattr(claim, "modified_count", 0) != 1:
-            logger.info(
-                "Task 2 ignored channel file message %s because another file is active or it was already handled",
-                getattr(message, "id", "unknown"),
-            )
-            return
+                "active": True,
+                "phase": "awaiting_prompt",
+                "source_chat_id": int(source_chat_id),
+                "source_message_id": int(message.id),
+                "source_filename": source_filename,
+                "source_caption": caption,
+                "rename_bot_id": int(rename_bot_id),
+                "started_at": datetime.now(timezone.utc),
+                "last_source_message_id": int(message.id),
+                "output_forwarded": False,
+                "seen_output_message_ids": [],
+            }
+            await _save_state(new_state)
 
         try:
             await client.forward_messages(
@@ -140,25 +186,253 @@ async def handle_anime_file(client, message) -> None:
             )
             logger.info(
                 "Task 2 forwarded one file from channel %s (message %s) to Rename Bot %s",
-                source_chat_id, message.id, rename_bot_id,
+                source_chat_id,
+                message.id,
+                rename_bot_id,
             )
         except Exception as exc:
-            await state.update_one(
-                {"_id": STATE_ID, "source_message_id": int(message.id)},
-                {"$set": {
-                    "active": False,
-                    "phase": "forward_failed",
-                    "last_error": type(exc).__name__,
-                    "updated_at": datetime.now(timezone.utc),
-                }},
-            )
+            async with _QUEUE_LOCK:
+                current = await _get_state()
+                if current and int(current.get("source_message_id", -1)) == int(message.id):
+                    current["active"] = False
+                    current["phase"] = "forward_failed"
+                    current["last_error"] = type(exc).__name__
+                    await _save_state(current)
             logger.exception("Task 2 could not forward channel message %s", message.id)
     except Exception:
         logger.exception("Task 2 channel-file handler failed")
 
 
-async def handle_rename_prompt(client, message) -> None:
-    """Reply only to the configured Rename Bot's exact filename prompt."""
+def _is_document_button_label(raw_label: str) -> bool:
+    label = str(raw_label or "").strip()
+    if not label or _VIDEO_LABEL_RE.search(label):
+        return False
+    return bool(
+        _DOCUMENT_LABEL_RE.search(label)
+        or label.casefold() in {"document", "doc", "📄 document", "📁 document"}
+    )
+
+
+def _first_inline_button_position(message) -> Optional[tuple[int, int]]:
+    markup = getattr(message, "reply_markup", None)
+    inline_rows = getattr(markup, "inline_keyboard", None) or []
+    if inline_rows and len(inline_rows[0]) > 0:
+        return 0, 0
+    return None
+
+
+def _document_button_position(message) -> Optional[tuple[int, int]]:
+    markup = getattr(message, "reply_markup", None)
+    inline_rows = getattr(markup, "inline_keyboard", None) or []
+    for row_index, row in enumerate(inline_rows):
+        for column_index, button in enumerate(row):
+            label = str(getattr(button, "text", "") or "")
+            callback_data = getattr(button, "callback_data", None)
+            if _is_document_button_label(label) and callback_data is not None:
+                return row_index, column_index
+
+    reply_rows = getattr(markup, "keyboard", None) or []
+    for row_index, row in enumerate(reply_rows):
+        for column_index, button in enumerate(row):
+            label = str(getattr(button, "text", "") or "")
+            if _is_document_button_label(label):
+                return row_index, column_index
+    return None
+
+
+def _target_button_position(message) -> Optional[tuple[int, int]]:
+    """Click the first inline button on 'Select The Output File Type'; else Document."""
+    if _SELECT_OUTPUT_TYPE_RE.search(_text_of(message)):
+        first_inline = _first_inline_button_position(message)
+        if first_inline is not None:
+            return first_inline
+    return _document_button_position(message)
+
+
+async def _send_getlinkauto_once(client, state: dict[str, Any]) -> dict[str, Any]:
+    """Send /getlinkauto once to the Anime File Channel after first Document selection."""
+    async with _QUEUE_LOCK:
+        latest = await _get_state()
+        if not latest or not latest.get("active"):
+            return state
+        if latest.get("getlinkauto_attempted") or latest.get("getlinkauto_sent"):
+            return latest
+        latest["getlinkauto_attempted"] = True
+        latest["getlinkauto_attempted_at"] = datetime.now(timezone.utc)
+        await _save_state(latest)
+
+    try:
+        sent_cmd = await client.send_message(int(latest["source_chat_id"]), "/getlinkauto")
+    except Exception as exc:
+        async with _QUEUE_LOCK:
+            current = await _get_state()
+            if current:
+                current["getlinkauto_failed"] = True
+                current["getlinkauto_error"] = type(exc).__name__
+                await _save_state(current)
+        logger.exception("Task 2 one-time /getlinkauto send failed")
+        return latest
+
+    async with _QUEUE_LOCK:
+        current = await _get_state()
+        if current:
+            current["getlinkauto_sent"] = True
+            current["getlinkauto_message_id"] = int(getattr(sent_cmd, "id", 0) or 0)
+            current["getlinkauto_sent_at"] = datetime.now(timezone.utc)
+            await _save_state(current)
+            logger.info("Task 2 sent /getlinkauto once after first Document selection")
+            return current
+    return latest
+
+
+async def _handle_rename_prompt(client, message, settings) -> bool:
+    prompt_text = _text_of(message)
+    original_filename = extract_old_filename_prompt(prompt_text)
+    if not original_filename:
+        return False
+
+    async with _QUEUE_LOCK:
+        current = await _get_state()
+        if not current or not current.get("active") or current.get("phase") != "awaiting_prompt":
+            return False
+
+        expected_filename = current.get("source_filename")
+        if expected_filename and not str(expected_filename).startswith("telegram_file_"):
+            if not _same_filename(expected_filename, original_filename):
+                logger.warning("Task 2 ignored Rename Bot prompt: old filename did not match active file")
+                return True
+
+        template = settings.get("rename_format")
+        if not template:
+            logger.error("Task 2 has no saved rename format; set it with /setrenameformat")
+            return True
+
+        caption = str(current.get("source_caption") or "")
+        new_filename = _render_filename_with_fallback(original_filename, template, caption=caption)
+        if not new_filename:
+            logger.error("Task 2 rendered an empty filename; no reply was sent")
+            return True
+
+        current["phase"] = "responding"
+        current["prompt_message_id"] = int(message.id)
+        current["generated_filename"] = new_filename
+        await _save_state(current)
+
+    try:
+        await message.reply_text(new_filename, quote=True, parse_mode=None)
+    except Exception:
+        async with _QUEUE_LOCK:
+            current = await _get_state()
+            if current and current.get("phase") == "responding" and int(current.get("prompt_message_id", -1)) == int(message.id):
+                current["phase"] = "awaiting_prompt"
+                await _save_state(current)
+        logger.exception("Task 2 could not reply to Rename Bot prompt %s", message.id)
+        return True
+
+    async with _QUEUE_LOCK:
+        current = await _get_state()
+        if current and current.get("phase") == "responding" and int(current.get("prompt_message_id", -1)) == int(message.id):
+            current["phase"] = "awaiting_document"
+            current["filename_replied_at"] = datetime.now(timezone.utc)
+            await _save_state(current)
+    logger.info("Task 2 replied with generated filename to Rename Bot prompt %s: %s", message.id, new_filename)
+    return True
+
+
+async def _handle_document_button(client, message) -> bool:
+    async with _QUEUE_LOCK:
+        current = await _get_state()
+        if not current or not current.get("active") or current.get("phase") != "awaiting_document":
+            return False
+        position = _target_button_position(message)
+        if position is None:
+            return False
+        current["phase"] = "selecting_document"
+        current["selection_message_id"] = int(message.id)
+        await _save_state(current)
+
+    try:
+        await message.click(position[0], position[1], timeout=20)
+    except Exception:
+        async with _QUEUE_LOCK:
+            current = await _get_state()
+            if current and current.get("phase") == "selecting_document":
+                current["phase"] = "awaiting_document"
+                await _save_state(current)
+        logger.exception("Task 2 could not click Document button on Rename Bot message %s", message.id)
+        return True
+
+    async with _QUEUE_LOCK:
+        current = await _get_state()
+        if not current or current.get("phase") != "selecting_document":
+            return True
+        current["document_selected"] = True
+        current["document_selected_at"] = datetime.now(timezone.utc)
+        current["phase"] = "waiting_output"
+        await _save_state(current)
+
+    await _send_getlinkauto_once(client, current)
+    return True
+
+
+async def _handle_renamed_output(client, message) -> bool:
+    media_doc = getattr(message, "document", None)
+    if media_doc is None:
+        return False
+    doc_name = getattr(media_doc, "file_name", None)
+    if not doc_name:
+        return False
+    doc_basename = Path(str(doc_name).replace("\\", "/")).name
+    msg_id = int(getattr(message, "id", 0) or 0)
+    if msg_id <= 0:
+        return False
+
+    async with _QUEUE_LOCK:
+        current = await _get_state()
+        if not current or not current.get("active"):
+            return False
+        if current.get("phase") not in {"waiting_output", "awaiting_document", "selecting_document"}:
+            return False
+
+        seen = {int(x) for x in (current.get("seen_output_message_ids") or [])}
+        if msg_id in seen or current.get("output_forwarded"):
+            return True
+
+        expected = str(current.get("generated_filename") or "").strip()
+        if expected and Path(expected.replace("\\", "/")).name.casefold() != doc_basename.casefold():
+            return False
+
+        seen_list = list(current.get("seen_output_message_ids") or [])
+        seen_list.append(msg_id)
+        current["seen_output_message_ids"] = seen_list
+        current["output_message_id"] = msg_id
+        current["output_filename"] = doc_basename
+        await _save_state(current)
+
+    try:
+        await client.forward_messages(
+            chat_id=int(current["source_chat_id"]),
+            from_chat_id=int(current["rename_bot_id"]),
+            message_ids=msg_id,
+        )
+    except Exception:
+        logger.exception("Task 2 could not forward renamed document %s", doc_basename)
+        return True
+
+    async with _QUEUE_LOCK:
+        final_state = await _get_state()
+        if final_state:
+            final_state["output_forwarded"] = True
+            final_state["active"] = False
+            final_state["phase"] = "idle"
+            final_state["completed_at"] = datetime.now(timezone.utc)
+            await _save_state(final_state)
+    logger.info("Task 2 forwarded renamed document %s to channel %s", doc_basename, current["source_chat_id"])
+    return True
+
+
+async def handle_rename_bot_message(client, message) -> None:
+    """Handle Rename Bot prompts, Document selection, and completed output forwarding."""
     try:
         settings = await _settings().find_one({"_id": "primary"})
         if not settings:
@@ -173,77 +447,16 @@ async def handle_rename_prompt(client, message) -> None:
             return
 
         if await _task3_owns_workflow():
-            logger.info("Task 2 stood aside because Task 3 owns the active Rename Bot prompt")
+            logger.info("Task 2 stood aside because Task 3 owns the active Rename Bot workflow")
             return
 
-        prompt_text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
-        original_filename = extract_old_filename_prompt(prompt_text)
-        if not original_filename:
+        if await _handle_rename_prompt(client, message, settings):
             return
-
-        state = _state()
-        current = await state.find_one({"_id": STATE_ID})
-        if not current or not current.get("active") or current.get("phase") != "awaiting_prompt":
-            logger.info("Task 2 ignored a Rename Bot prompt because no file is awaiting a filename")
+        if await _handle_document_button(client, message):
             return
-
-        expected_filename = current.get("source_filename")
-        if expected_filename and not str(expected_filename).startswith("telegram_file_"):
-            if not _same_filename(expected_filename, original_filename):
-                logger.warning(
-                    "Task 2 ignored Rename Bot prompt: old filename did not match the active channel file"
-                )
-                return
-
-        template = settings.get("rename_format")
-        if not template:
-            logger.error("Task 2 has no saved rename format; set it with /setrenameformat")
-            return
-        new_filename = render_task2_filename(original_filename, template)
-        if not new_filename:
-            logger.error("Task 2 rendered an empty filename; no reply was sent")
-            return
-
-        claim = await state.update_one(
-            {
-                "_id": STATE_ID,
-                "active": True,
-                "phase": "awaiting_prompt",
-                "source_message_id": current.get("source_message_id"),
-            },
-            {"$set": {
-                "phase": "responding",
-                "prompt_message_id": int(message.id),
-                "generated_filename": new_filename,
-                "updated_at": datetime.now(timezone.utc),
-            }},
-        )
-        if getattr(claim, "modified_count", 0) != 1:
-            return
-
-        try:
-            # This is deliberately only the filename, sent as a direct reply to
-            # the Rename Bot's prompt. No button selection or further workflow.
-            await message.reply_text(new_filename, quote=True, parse_mode=None)
-        except Exception:
-            await state.update_one(
-                {"_id": STATE_ID, "prompt_message_id": int(message.id)},
-                {"$set": {"phase": "awaiting_prompt"}},
-            )
-            logger.exception("Task 2 could not reply to Rename Bot prompt %s", message.id)
-            return
-
-        await state.update_one(
-            {"_id": STATE_ID, "prompt_message_id": int(message.id)},
-            {"$set": {
-                "active": False,
-                "phase": "idle",
-                "completed_at": datetime.now(timezone.utc),
-            }},
-        )
-        logger.info("Task 2 replied with the generated filename to Rename Bot prompt %s", message.id)
+        await _handle_renamed_output(client, message)
     except Exception:
-        logger.exception("Task 2 Rename Bot prompt handler failed")
+        logger.exception("Task 2 Rename Bot message handler failed")
 
 
 def install_personal_account_handlers(client) -> bool:
@@ -251,10 +464,11 @@ def install_personal_account_handlers(client) -> bool:
     if getattr(client, "_aniflix_task2_handlers_installed", False):
         return False
     from pyrogram import filters
-    from pyrogram.handlers import MessageHandler
+    from pyrogram.handlers import EditedMessageHandler, MessageHandler
 
     client.add_handler(MessageHandler(handle_anime_file, filters.channel), group=50)
-    client.add_handler(MessageHandler(handle_rename_prompt, filters.private), group=50)
+    client.add_handler(MessageHandler(handle_rename_bot_message, filters.private), group=50)
+    client.add_handler(EditedMessageHandler(handle_rename_bot_message, filters.private), group=50)
     client._aniflix_task2_handlers_installed = True
     logger.info("Task 2 personal-account handlers installed")
     return True

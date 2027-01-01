@@ -11,6 +11,7 @@ from pathlib import Path
 from helper.file_names import sanitize_filename, source_basename
 
 _FIELD_RE = re.compile(r"\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}")
+_AT_MENTION_RE = re.compile(r"(?<![\w])@[^\s._\[\]()]+")
 _SEASON_EPISODE_PATTERNS = (
     re.compile(
         r"(?i)(?<![A-Za-z0-9])S(?:eason)?[ ._-]*(\d{1,2})[ ._-]*E(?:P|pisode)?[ ._-]*(\d{1,6})(?:\s*[-–]\s*(\d{1,6}))?(?![A-Za-z0-9])"
@@ -26,6 +27,7 @@ _QUALITY_PATTERN = re.compile(
     r"(?i)(?<![A-Za-z0-9])(2160p|1440p|1080p|720p|480p|360p|240p|8k|4k|2k|"
     r"WEB[- .]?DL|WEBRip|BluRay|BRRip|HDRip|HDTV)(?![A-Za-z0-9])"
 )
+_ANY_RES_P_PATTERN = re.compile(r"(?<![A-Za-z0-9])(\d{2,4}[pP])(?![A-Za-z0-9])")
 _CODEC_PATTERN = re.compile(r"(?i)\b(x264|x265|h264|h265|hevc|av1)\b")
 _AUDIO_PATTERN = re.compile(
     r"(?i)\b(dual[ ._-]*audio|multi[ ._-]*audio|tamil|japanese|english|hindi|telugu|malayalam)\b"
@@ -35,7 +37,12 @@ _SPECIAL_PATTERN = re.compile(r"(?i)\b(OVA|ONA|Special|Movie|NCOP|NCED)\b")
 _WHITESPACE = re.compile(r"\s+")
 
 
+def _strip_mentions(value: str) -> str:
+    return _AT_MENTION_RE.sub(" ", str(value or ""))
+
+
 def _clean_part(value: str) -> str:
+    value = _strip_mentions(value)
     value = re.sub(r"[._]+", " ", value)
     value = re.sub(r"\s+[-–—]+\s+", " ", value)
     value = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", value)
@@ -46,7 +53,7 @@ def _clean_part(value: str) -> str:
 def parse_task2_filename(filename: str) -> dict[str, str]:
     """Extract supported Rename Bot fields from a source filename."""
     original = source_basename(filename)
-    stem = Path(original).stem
+    stem = _strip_mentions(Path(original).stem)
     season = ""
     episode = ""
     episode_end = ""
@@ -65,13 +72,8 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
             episode = episode_match.group(1)
             episode_end = episode_match.group(2) or ""
 
-    quality_match = _QUALITY_PATTERN.search(stem)
+    quality_match = _QUALITY_PATTERN.search(stem) or _ANY_RES_P_PATTERN.search(stem)
     codec_match = _CODEC_PATTERN.search(stem)
-    # A language word can legitimately be part of an anime title (for example,
-    # "Naruto Shippuden Tamil"). Prefer an audio tag that appears after the
-    # episode marker; never strip a title word merely because it matches a
-    # language name. If there is no episode marker, only treat a language token
-    # after the quality marker as release metadata.
     audio_matches = list(_AUDIO_PATTERN.finditer(stem))
     audio_match = None
     if episode_match:
@@ -87,8 +89,6 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
     subtitle_match = _SUBTITLE_PATTERN.search(stem)
     special_match = _SPECIAL_PATTERN.search(stem)
 
-    # In common release names, the title and episode precede the quality tag;
-    # text following the quality tag is usually the release group.
     quality_end = quality_match.end() if quality_match else len(stem)
     if quality_match:
         title_source = stem[:quality_match.start()]
@@ -109,13 +109,9 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
             rel_end = episode_match.end() - quality_end
             group_source = group_source[:rel_start] + " " + group_source[rel_end:]
 
-    # Remove known ancillary tags in case they occur before the quality token.
     for match in (codec_match, audio_match, subtitle_match, special_match):
         if not match or match.start() >= len(title_source):
             continue
-        # Bracketed release tags are removed by _clean_part below. Avoid a
-        # global string replacement here because the same word may be part of
-        # the anime title (e.g. "Naruto Shippuden Tamil [Tamil]").
         before = stem[match.start() - 1] if match.start() > 0 else ""
         after_index = match.end()
         after = stem[after_index] if after_index < len(stem) else ""
@@ -128,12 +124,11 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
         if match and match.start() >= quality_end:
             group_source = group_source.replace(match.group(0), " ", 1)
     release_group = _clean_part(group_source)
-    # If there was no title before the quality tag (unusual ordering), fall back
-    # to the whole stem with all recognized metadata removed.
     if not title:
         fallback = stem
         for pattern in (
             _QUALITY_PATTERN,
+            _ANY_RES_P_PATTERN,
             _EPISODE_PATTERN,
             _CODEC_PATTERN,
             _AUDIO_PATTERN,
@@ -146,7 +141,7 @@ def parse_task2_filename(filename: str) -> dict[str, str]:
         title = _clean_part(fallback)
 
     return {
-        "title": title or Path(original).stem or "file",
+        "title": title or _clean_part(Path(original).stem) or "file",
         "season": season or "XX",
         "episode": episode or "XX",
         "episode_end": episode_end,
@@ -165,11 +160,10 @@ def render_task2_filename(original_filename: str, template: str) -> str:
     original_extension = Path(original).suffix
     fields = parse_task2_filename(original)
     rendered = _FIELD_RE.sub(
-        lambda match: fields.get(match.group(1).lower(), ""),
+        lambda match: _strip_mentions(fields.get(match.group(1).lower(), "")),
         str(template or "").strip(),
     )
-    # The /setrenameformat command validates placeholders. Keep unknown/incomplete
-    # braces harmless if a template was edited directly in MongoDB.
+    rendered = _strip_mentions(rendered)
     rendered = re.sub(r"\{[^{}]*\}", "", rendered)
     rendered = _WHITESPACE.sub(" ", rendered).strip(" .")
     rendered = re.sub(r"\[\s*\]|\(\s*\)", "", rendered)

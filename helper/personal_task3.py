@@ -35,6 +35,7 @@ MAX_BATCH_FILES = 3
 _QUEUE_LOCK = asyncio.Lock()
 _PROGRESS_LOCK = asyncio.Lock()
 _DOCUMENT_RETRY_TASKS: dict[str, asyncio.Task] = {}
+_CANCEL_COMMAND_RE = re.compile(r"^/canceltask(?:@\w+)?(?:\s|$)", re.IGNORECASE)
 
 _QUALITY_ALIASES = {
     "480p": re.compile(r"(?i)480\s*[pᴘ]"),
@@ -67,6 +68,11 @@ def _presets_collection():
 
 def _text_of(message) -> str:
     return str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
+
+
+def _is_canceltask_command(message) -> bool:
+    text = _text_of(message).strip()
+    return bool(_CANCEL_COMMAND_RE.match(text))
 
 
 def _media_quality(filename: str, caption: str = "") -> str:
@@ -340,9 +346,80 @@ async def _forward_source_item(client, state: dict[str, Any], index: int) -> boo
     return True
 
 
+async def cancel_all_tasks(bot_client=None) -> dict[str, Any]:
+    """Immediately cancel active Task 3 (and active Task 2 if present)."""
+    task3_result = await cancel_current_task(bot_client=bot_client)
+    task2_cancelled = False
+    try:
+        task2_col = _database()["anime_autopost_task2_state"]
+        t2_state = await task2_col.find_one({"_id": STATE_ID})
+        if t2_state and t2_state.get("active") and t2_state.get("phase") not in {"idle", "complete", "cancelled"}:
+            await task2_col.update_one(
+                {"_id": STATE_ID},
+                {
+                    "$set": {
+                        "active": False,
+                        "phase": "cancelled",
+                        "cancelled_at": datetime.now(timezone.utc),
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                },
+            )
+            task2_cancelled = True
+            logger.info("Task 3 /canceltask also cancelled active Task 2 state")
+    except Exception:
+        logger.exception("Task 3 /canceltask could not reset Task 2 state")
+
+    return {
+        "cancelled": bool(task3_result.get("cancelled") or task2_cancelled),
+        "task3": task3_result,
+        "task2_cancelled": task2_cancelled,
+    }
+
+
+async def handle_canceltask_command(client, message) -> None:
+    """Handle /canceltask sent in the configured Anime File Channel."""
+    try:
+        if not _is_canceltask_command(message):
+            return
+        settings = await _settings_collection().find_one({"_id": "primary"})
+        if not settings:
+            return
+        source_chat_id = settings.get("anime_file_channel_id")
+        if not source_chat_id:
+            return
+        if int(getattr(getattr(message, "chat", None), "id", 0)) != int(source_chat_id):
+            return
+
+        bot_client = getattr(client, "_aniflix_bot_client", None)
+        if bot_client is None:
+            try:
+                from helper.personal_account import personal_account_manager
+                bot_client = getattr(personal_account_manager, "bot_client", None)
+            except Exception:
+                bot_client = None
+
+        result = await cancel_all_tasks(bot_client=bot_client)
+        if result.get("cancelled"):
+            title = html.escape(str((result.get("task3") or {}).get("title") or "active task"))
+            reply_text = f"🛑 Cancelled all active tasks immediately ({title})."
+        else:
+            reply_text = "ℹ️ No active task to cancel."
+
+        try:
+            await message.reply_text(reply_text, quote=True, parse_mode="html")
+        except Exception:
+            await client.send_message(int(source_chat_id), reply_text, parse_mode="html")
+    except Exception:
+        logger.exception("Task 3 /canceltask handler failed")
+
+
 async def handle_anime_file(client, message) -> None:
     """Find a saved anime preset, then queue quality-matched files sequentially."""
     try:
+        if _is_canceltask_command(message):
+            await handle_canceltask_command(client, message)
+            return
         settings = await _settings_collection().find_one({"_id": "primary"})
         if not settings:
             return
@@ -1219,6 +1296,7 @@ def install_personal_task3_handlers(client) -> bool:
     from pyrogram import filters
     from pyrogram.handlers import MessageHandler, EditedMessageHandler
 
+    client.add_handler(MessageHandler(handle_canceltask_command, filters.channel), group=48)
     client.add_handler(MessageHandler(handle_anime_file, filters.channel), group=49)
     client.add_handler(MessageHandler(handle_rename_bot_message, filters.private), group=49)
     client.add_handler(EditedMessageHandler(handle_rename_bot_message, filters.private), group=49)

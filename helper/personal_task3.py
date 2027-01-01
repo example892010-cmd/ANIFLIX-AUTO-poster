@@ -35,7 +35,7 @@ MAX_BATCH_FILES = 3
 _QUEUE_LOCK = asyncio.Lock()
 _PROGRESS_LOCK = asyncio.Lock()
 _DOCUMENT_RETRY_TASKS: dict[str, asyncio.Task] = {}
-_CANCEL_COMMAND_RE = re.compile(r"^/canceltask(?:@\w+)?(?:\s|$)", re.IGNORECASE)
+_CANCEL_COMMAND_RE = re.compile(r"^/canceljob(?:@\w+)?(?:\s|$)", re.IGNORECASE)
 _HANDLED_CANCEL_MSG_IDS: set[int] = set()
 
 _QUALITY_ALIASES = {
@@ -71,7 +71,7 @@ def _text_of(message) -> str:
     return str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
 
 
-def _is_canceltask_command(message) -> bool:
+def _is_canceljob_command(message) -> bool:
     text = _text_of(message).strip()
     return bool(_CANCEL_COMMAND_RE.match(text))
 
@@ -347,10 +347,10 @@ async def _forward_source_item(client, state: dict[str, Any], index: int) -> boo
     return True
 
 
-async def handle_canceltask_command(client, message) -> None:
-    """Handle /canceltask sent in the configured Anime File Channel."""
+async def handle_canceljob_command(client, message) -> None:
+    """Handle /canceljob sent in the configured Anime File Channel."""
     try:
-        if not _is_canceltask_command(message):
+        if not _is_canceljob_command(message):
             return
         msg_id = int(getattr(message, "id", 0) or 0)
         if msg_id > 0:
@@ -381,23 +381,23 @@ async def handle_canceltask_command(client, message) -> None:
         result = await cancel_current_task(bot_client=bot_client)
         if result.get("cancelled"):
             title = html.escape(str(result.get("title") or "active task"))
-            reply_text = f"🛑 Cancelled active task ({title})."
+            reply_text = f"🛑 Cancelled active rename task ({title})."
         else:
-            reply_text = "ℹ️ No active task to cancel."
+            reply_text = "ℹ️ No active rename task to cancel."
 
         try:
             await message.reply_text(reply_text, quote=True, parse_mode="HTML")
         except Exception:
             await client.send_message(int(source_chat_id), reply_text, parse_mode="HTML")
     except Exception:
-        logger.exception("Task 3 /canceltask handler failed")
+        logger.exception("Task 3 /canceljob handler failed")
 
 
 async def handle_anime_file(client, message) -> None:
     """Find a saved anime preset, then queue quality-matched files sequentially."""
     try:
-        if _is_canceltask_command(message):
-            await handle_canceltask_command(client, message)
+        if _is_canceljob_command(message):
+            await handle_canceljob_command(client, message)
             return
         settings = await _settings_collection().find_one({"_id": "primary"})
         if not settings:
@@ -1275,7 +1275,7 @@ def install_personal_task3_handlers(client) -> bool:
     from pyrogram import filters
     from pyrogram.handlers import MessageHandler, EditedMessageHandler
 
-    client.add_handler(MessageHandler(handle_canceltask_command, filters.channel), group=48)
+    client.add_handler(MessageHandler(handle_canceljob_command, filters.channel), group=48)
     client.add_handler(MessageHandler(handle_anime_file, filters.channel), group=49)
     client.add_handler(MessageHandler(handle_rename_bot_message, filters.private), group=49)
     client.add_handler(EditedMessageHandler(handle_rename_bot_message, filters.private), group=49)

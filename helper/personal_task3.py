@@ -32,8 +32,6 @@ PRESETS_COLLECTION = "anime_autopost_saved_batches"
 STATE_ID = "primary"
 QUALITY_ORDER = ("480p", "720p", "1080p")
 MAX_BATCH_FILES = 3
-BATCH_RECEIVED_TEXT = "3 files received batch received"
-GETLINKAUTO_COMMAND = "/getlinkauto"
 _QUEUE_LOCK = asyncio.Lock()
 _PROGRESS_LOCK = asyncio.Lock()
 _DOCUMENT_RETRY_TASKS: dict[str, asyncio.Task] = {}
@@ -298,76 +296,6 @@ async def _save_state(state: dict[str, Any]):
     )
 
 
-async def _notify_three_files_batch_received(client, task_id: str, source_chat_id: int) -> None:
-    """Send '3 files received batch received' once to the Anime File Channel."""
-    async with _QUEUE_LOCK:
-        latest = await _get_state()
-        if not latest or latest.get("task_id") != task_id or latest.get("phase") == "cancelled":
-            return
-        if len(latest.get("items") or []) < MAX_BATCH_FILES:
-            return
-        if latest.get("batch_received_notified") or latest.get("batch_received_notifying"):
-            return
-        latest["batch_received_notifying"] = True
-        await _save_state(latest)
-
-    try:
-        await client.send_message(int(source_chat_id), BATCH_RECEIVED_TEXT)
-    except Exception:
-        async with _QUEUE_LOCK:
-            current = await _get_state()
-            if current and current.get("task_id") == task_id:
-                current["batch_received_notifying"] = False
-                await _save_state(current)
-        logger.exception("Task 3 could not send '%s' to channel %s", BATCH_RECEIVED_TEXT, source_chat_id)
-        return
-
-    async with _QUEUE_LOCK:
-        current = await _get_state()
-        if current and current.get("task_id") == task_id:
-            current["batch_received_notifying"] = False
-            current["batch_received_notified"] = True
-            current["batch_received_notified_at"] = datetime.now(timezone.utc)
-            await _save_state(current)
-    logger.info("Task 3 sent '%s' to channel %s", BATCH_RECEIVED_TEXT, source_chat_id)
-
-
-async def _send_channel_getlinkauto_once(client, task_id: str, source_chat_id: int) -> None:
-    """Send /getlinkauto once to the Anime File Channel after all 3 renamed files are forwarded."""
-    async with _QUEUE_LOCK:
-        latest = await _get_state()
-        if not latest or latest.get("task_id") != task_id or latest.get("phase") == "cancelled":
-            return
-        items = list(latest.get("items") or [])
-        if len(items) < MAX_BATCH_FILES or not all(bool(entry.get("forwarded_to_source")) for entry in items[:MAX_BATCH_FILES]):
-            return
-        if latest.get("post_outputs_getlinkauto_sent") or latest.get("post_outputs_getlinkauto_sending"):
-            return
-        latest["post_outputs_getlinkauto_sending"] = True
-        await _save_state(latest)
-
-    try:
-        sent_cmd = await client.send_message(int(source_chat_id), GETLINKAUTO_COMMAND)
-    except Exception:
-        async with _QUEUE_LOCK:
-            current = await _get_state()
-            if current and current.get("task_id") == task_id:
-                current["post_outputs_getlinkauto_sending"] = False
-                await _save_state(current)
-        logger.exception("Task 3 could not send %s to channel %s after 3 renamed files", GETLINKAUTO_COMMAND, source_chat_id)
-        return
-
-    async with _QUEUE_LOCK:
-        current = await _get_state()
-        if current and current.get("task_id") == task_id:
-            current["post_outputs_getlinkauto_sending"] = False
-            current["post_outputs_getlinkauto_sent"] = True
-            current["post_outputs_getlinkauto_message_id"] = int(getattr(sent_cmd, "id", 0) or 0)
-            current["post_outputs_getlinkauto_sent_at"] = datetime.now(timezone.utc)
-            await _save_state(current)
-    logger.info("Task 3 sent %s to channel %s after all 3 renamed files were forwarded", GETLINKAUTO_COMMAND, source_chat_id)
-
-
 async def _forward_source_item(client, state: dict[str, Any], index: int) -> bool:
     """Forward one source file and commit the phase only if this task is still active."""
     items = state.get("items") or []
@@ -456,8 +384,6 @@ async def handle_anime_file(client, message) -> None:
         ]
 
         dispatch = None
-        reached_three_files = False
-        active_task_id = ""
         async with _QUEUE_LOCK:
             state = await _get_state()
             phase = (state or {}).get("phase")
@@ -491,10 +417,6 @@ async def handle_anime_file(client, message) -> None:
                     "progress_by_quality": {},
                     "progress_details": {},
                     "progress_posts": [],
-                    "batch_received_notified": False,
-                    "batch_received_notifying": False,
-                    "post_outputs_getlinkauto_sent": False,
-                    "post_outputs_getlinkauto_sending": False,
                     "started_at": datetime.now(timezone.utc),
                     "batch_identity": list(item["batch_identity"]),
                 }
@@ -521,17 +443,12 @@ async def handle_anime_file(client, message) -> None:
                     return
                 items.append(item)
                 state["items"] = items
-                if len(items) == MAX_BATCH_FILES and not state.get("batch_received_notified") and not state.get("batch_received_notifying"):
-                    reached_three_files = True
-                    active_task_id = str(state.get("task_id") or "")
                 if phase == "awaiting_more_files":
                     dispatch = len(items) - 1
                     state["current_index"] = dispatch
                     state["phase"] = "sending_file"
                 await _save_state(state)
 
-        if reached_three_files and active_task_id:
-            await _notify_three_files_batch_received(client, active_task_id, int(source_chat_id))
         if dispatch is not None:
             await _forward_source_item(client, state, dispatch)
     except Exception:
@@ -651,7 +568,7 @@ def _target_button_position(message) -> Optional[tuple[int, int]]:
 
 
 async def _send_getlinkauto_once(client, state: dict[str, Any]) -> dict[str, Any]:
-    """Send /getlinkauto once to the Anime File Channel after the first Document click."""
+    """Send /getlinkauto exactly once, immediately after the first Document click."""
     latest = await _get_state()
     if not latest or latest.get("task_id") != state.get("task_id"):
         return state
@@ -662,19 +579,19 @@ async def _send_getlinkauto_once(client, state: dict[str, Any]) -> dict[str, Any
     latest["getlinkauto_attempted_at"] = datetime.now(timezone.utc)
     await _save_state(latest)
     try:
-        command_message = await client.send_message(int(latest["source_chat_id"]), GETLINKAUTO_COMMAND)
+        command_message = await client.send_message(int(latest["source_chat_id"]), "/getlinkauto")
     except Exception as exc:
         latest["getlinkauto_failed"] = True
         latest["getlinkauto_error"] = type(exc).__name__
         await _save_state(latest)
-        logger.exception("Task 3 one-time %s send failed after first Document selection", GETLINKAUTO_COMMAND)
+        logger.exception("Task 3 one-time /getlinkauto send failed after first Document selection")
         return latest
 
     latest["getlinkauto_sent"] = True
     latest["getlinkauto_message_id"] = int(getattr(command_message, "id", 0) or 0)
     latest["getlinkauto_sent_at"] = datetime.now(timezone.utc)
     await _save_state(latest)
-    logger.info("Task 3 sent %s once after the first Document selection", GETLINKAUTO_COMMAND)
+    logger.info("Task 3 sent /getlinkauto once after the first Document selection")
     return latest
 
 
@@ -694,7 +611,7 @@ async def _finish_document_selection(client, state, index: int) -> None:
             state["phase"] = "getlinkauto_failed"
             state["last_error"] = "getlinkauto_send_failed"
             await _save_state(state)
-            logger.error("Task 3 paused because %s was not confirmed as sent", GETLINKAUTO_COMMAND)
+            logger.error("Task 3 paused because /getlinkauto was not confirmed as sent")
             return
         items = list(state.get("items") or [])
 
@@ -1157,14 +1074,14 @@ def _expected_output_item(state, filename: str):
     return None
 
 
-async def _forward_single_output_locked(client, state: dict[str, Any], index: int, message_id: int) -> bool:
+async def _forward_single_output_locked(client, state: dict[str, Any], index: int, message_id: int) -> None:
     """Forward one completed output document once and mark it forwarded."""
     items = list(state.get("items") or [])
     if index < 0 or index >= len(items):
-        return False
+        return
     item = items[index]
     if item.get("forwarded_to_source"):
-        return True
+        return
 
     task_id = state.get("task_id")
     source_chat_id = int(state["source_chat_id"])
@@ -1183,14 +1100,14 @@ async def _forward_single_output_locked(client, state: dict[str, Any], index: in
             latest["failed_output_filename"] = item.get("generated_filename")
             await _save_state(latest)
         logger.exception("Task 3 could not forward renamed output %s", item.get("generated_filename"))
-        return False
+        return
 
     latest = await _get_state()
     if not latest or latest.get("task_id") != task_id or latest.get("phase") == "cancelled":
-        return False
+        return
     latest_items = list(latest.get("items") or [])
     if index >= len(latest_items):
-        return False
+        return
     latest_items[index]["output_message_id"] = int(message_id)
     latest_items[index]["forwarded_to_source"] = True
     latest_items[index]["forwarded_to_source_at"] = datetime.now(timezone.utc)
@@ -1202,10 +1119,12 @@ async def _forward_single_output_locked(client, state: dict[str, Any], index: in
         forwarded.append(name)
     latest["outputs_forwarded"] = forwarded
 
+    expected_total = MAX_BATCH_FILES if len(latest_items) >= MAX_BATCH_FILES else len(latest_items)
     all_forwarded = (
-        len(latest_items) >= MAX_BATCH_FILES
-        and all(bool(entry.get("forwarded_to_source")) for entry in latest_items[:MAX_BATCH_FILES])
+        len(latest_items) >= expected_total
+        and all(bool(entry.get("forwarded_to_source")) for entry in latest_items)
         and latest.get("phase") in {"waiting_outputs", "awaiting_more_files", "awaiting_document", "sending_file", "awaiting_prompt"}
+        and len(latest_items) == MAX_BATCH_FILES
     )
     if all_forwarded:
         latest["phase"] = "complete"
@@ -1214,7 +1133,6 @@ async def _forward_single_output_locked(client, state: dict[str, Any], index: in
 
     await _save_state(latest)
     logger.info("Task 3 forwarded renamed document %s to channel %s", name, source_chat_id)
-    return all_forwarded
 
 
 async def _handle_output_document(client, message, _stale_state) -> bool:
@@ -1229,17 +1147,11 @@ async def _handle_output_document(client, message, _stale_state) -> bool:
     if msg_id <= 0:
         return False
 
-    completed_three_outputs = False
-    task_id = ""
-    source_chat_id = 0
-
     async with _QUEUE_LOCK:
         latest = await _get_state()
         if not latest or latest.get("phase") in {None, "idle", "cancelled"}:
             return False
 
-        task_id = str(latest.get("task_id") or "")
-        source_chat_id = int(latest.get("source_chat_id") or 0)
         seen_ids = {int(value) for value in (latest.get("seen_output_message_ids") or [])}
         if msg_id in seen_ids:
             return True
@@ -1269,10 +1181,7 @@ async def _handle_output_document(client, message, _stale_state) -> bool:
         latest["items"] = latest_items
         await _save_state(latest)
 
-        completed_three_outputs = await _forward_single_output_locked(client, latest, index, msg_id)
-
-    if completed_three_outputs and task_id and source_chat_id:
-        await _send_channel_getlinkauto_once(client, task_id, source_chat_id)
+        await _forward_single_output_locked(client, latest, index, msg_id)
     return True
 
 

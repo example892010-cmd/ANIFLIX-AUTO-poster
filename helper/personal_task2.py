@@ -227,9 +227,12 @@ def _find_prompt_file(files: list, original_filename: str):
 
 
 def _find_output_file(files: list, output_filename: str):
+    # The rename bot can return a document very quickly after the callback.
+    # Include selecting_document so an early output update is not lost while
+    # the click request is still returning to this client.
     for item in files:
 
-        if item.get("phase") != "waiting_output":
+        if item.get("phase") not in {"selecting_document", "waiting_output"}:
             continue
 
         expected = str(item.get("generated_filename") or "")
@@ -238,6 +241,54 @@ def _find_output_file(files: list, output_filename: str):
             return item
 
     return None
+
+
+def _reply_to_message_id(message) -> Optional[int]:
+    """Return the id of the message this Rename Bot message replies to."""
+    reply = getattr(message, "reply_to_message", None)
+    reply_id = getattr(reply, "id", None) if reply is not None else None
+    if reply_id is None:
+        reply_id = getattr(message, "reply_to_message_id", None)
+    try:
+        return int(reply_id) if reply_id is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _find_document_file(files: list, message):
+    waiting = [item for item in files if item.get("phase") == "awaiting_document"]
+    if not waiting:
+        return None
+
+    message_id = int(getattr(message, "id", 0) or 0)
+    reply_to_id = _reply_to_message_id(message)
+    message_text = _text_of(message).casefold()
+
+    # Prefer an exact association. Some Rename Bots edit the original prompt
+    # to add the Document button; others send a new reply to our filename reply.
+    for item in waiting:
+        prompt_id = item.get("prompt_message_id")
+        reply_id = item.get("filename_reply_message_id")
+        if message_id and prompt_id is not None and message_id == int(prompt_id):
+            return item
+        if reply_to_id is not None and reply_to_id in {
+            int(value) for value in (prompt_id, reply_id) if value is not None
+        }:
+            return item
+
+    # Some Rename Bots include the generated filename in their output-type
+    # prompt. Use it when available before falling back to arrival order.
+    text_matches = [
+        item for item in waiting
+        if item.get("generated_filename")
+        and str(item["generated_filename"]).casefold() in message_text
+    ]
+    if len(text_matches) == 1:
+        return text_matches[0]
+
+    # Legacy Rename Bots send a generic button message without a reply link or
+    # filename. Their prompts are FIFO, so preserve the existing queue order.
+    return waiting[0]
 
 
 # ---------------------------------------------------------
@@ -458,15 +509,17 @@ def _document_button_position(message):
 
 
 def _target_button_position(message):
+    # Prefer the actual Document button. Only use the first inline button as
+    # a compatibility fallback when the Rename Bot labels the menu but its
+    # button text does not identify the media type.
+    document_position = _document_button_position(message)
+    if document_position is not None:
+        return document_position
 
     if _SELECT_OUTPUT_TYPE_RE.search(_text_of(message)):
+        return _first_inline_button_position(message)
 
-        first_inline = _first_inline_button_position(message)
-
-        if first_inline is not None:
-            return first_inline
-
-    return _document_button_position(message)
+    return None
 
 
 # ---------------------------------------------------------
@@ -496,8 +549,21 @@ async def _send_getlinkauto_once(client, state):
 
     try:
 
+        # /getlinkauto belongs in the Rename Bot's private chat, not the
+        # Anime File Channel where the original media was uploaded.
+        rename_bot_id = next(
+            (
+                int(item["rename_bot_id"])
+                for item in (latest.get("files") or [])
+                if item.get("rename_bot_id") is not None
+            ),
+            None,
+        )
+        if rename_bot_id is None:
+            raise RuntimeError("Rename Bot chat id is missing from Task 2 state")
+
         sent_cmd = await client.send_message(
-            int(latest["files"][0]["source_chat_id"]),
+            rename_bot_id,
             "/getlinkauto",
         )
 
@@ -587,15 +653,16 @@ async def _handle_rename_prompt(client, message, settings):
             logger.error("Task 2 generated an empty filename")
             return True
 
-        file_state["phase"] = "responding"
+        file_state["phase"] = "awaiting_document"
         file_state["prompt_message_id"] = int(message.id)
         file_state["generated_filename"] = new_filename
+        file_state.pop("filename_reply_message_id", None)
 
         await _save_state(current)
 
     try:
 
-        await message.reply_text(
+        reply_message = await message.reply_text(
             new_filename,
             quote=True,
             parse_mode=None,
@@ -630,11 +697,14 @@ async def _handle_rename_prompt(client, message, settings):
 
         if current:
 
+            reply_id = getattr(reply_message, "id", None)
+
             for item in current.get("files", []):
 
                 if int(item.get("prompt_message_id", -1)) == int(message.id):
 
-                    item["phase"] = "awaiting_document"
+                    if reply_id is not None:
+                        item["filename_reply_message_id"] = int(reply_id)
 
                     item["filename_replied_at"] = datetime.now(timezone.utc)
 
@@ -666,15 +736,12 @@ async def _handle_document_button(client, message):
         if not current:
             return False
 
-        # Select the next file waiting for its Document button.
-        waiting_file = None
-
-        for item in current.get("files", []):
-
-            if item.get("phase") == "awaiting_document":
-
-                waiting_file = item
-                break
+        # Correlate this button message with the file whose filename reply
+        # caused it. Fall back to FIFO for bots that send generic unlinked menus.
+        waiting_file = _find_document_file(
+            current.get("files") or [],
+            message,
+        )
 
         if not waiting_file:
             return False
@@ -730,7 +797,10 @@ async def _handle_document_button(client, message):
 
                     item["document_selected_at"] = datetime.now(timezone.utc)
 
-                    item["phase"] = "waiting_output"
+                    # Do not move the item backwards if the renamed output
+                    # arrived while the callback click was still completing.
+                    if item.get("phase") == "selecting_document":
+                        item["phase"] = "waiting_output"
 
             await _save_state(current)
 

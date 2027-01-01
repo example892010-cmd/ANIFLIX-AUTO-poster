@@ -36,6 +36,7 @@ _QUEUE_LOCK = asyncio.Lock()
 _PROGRESS_LOCK = asyncio.Lock()
 _DOCUMENT_RETRY_TASKS: dict[str, asyncio.Task] = {}
 _CANCEL_COMMAND_RE = re.compile(r"^/canceltask(?:@\w+)?(?:\s|$)", re.IGNORECASE)
+_HANDLED_CANCEL_MSG_IDS: set[int] = set()
 
 _QUALITY_ALIASES = {
     "480p": re.compile(r"(?i)480\s*[pᴘ]"),
@@ -382,6 +383,15 @@ async def handle_canceltask_command(client, message) -> None:
     try:
         if not _is_canceltask_command(message):
             return
+        msg_id = int(getattr(message, "id", 0) or 0)
+        if msg_id > 0:
+            if msg_id in _HANDLED_CANCEL_MSG_IDS:
+                return
+            _HANDLED_CANCEL_MSG_IDS.add(msg_id)
+            if len(_HANDLED_CANCEL_MSG_IDS) > 500:
+                _HANDLED_CANCEL_MSG_IDS.clear()
+                _HANDLED_CANCEL_MSG_IDS.add(msg_id)
+
         settings = await _settings_collection().find_one({"_id": "primary"})
         if not settings:
             return
@@ -407,9 +417,9 @@ async def handle_canceltask_command(client, message) -> None:
             reply_text = "ℹ️ No active task to cancel."
 
         try:
-            await message.reply_text(reply_text, quote=True, parse_mode="html")
+            await message.reply_text(reply_text, quote=True, parse_mode="HTML")
         except Exception:
-            await client.send_message(int(source_chat_id), reply_text, parse_mode="html")
+            await client.send_message(int(source_chat_id), reply_text, parse_mode="HTML")
     except Exception:
         logger.exception("Task 3 /canceltask handler failed")
 
@@ -525,6 +535,10 @@ async def handle_anime_file(client, message) -> None:
                     state["current_index"] = dispatch
                     state["phase"] = "sending_file"
                 await _save_state(state)
+                logger.info(
+                    "Task 3 queued file %s (%s) into active batch (%s/%s)",
+                    len(items), item["quality"], len(items), MAX_BATCH_FILES,
+                )
 
         if dispatch is not None:
             await _forward_source_item(client, state, dispatch)
@@ -1021,7 +1035,7 @@ async def _publish_or_edit_progress(state, personal_client=None) -> None:
                         chat_id=target,
                         message_id=int(current["message_id"]),
                         text=text,
-                        parse_mode="html",
+                        parse_mode="HTML",
                         disable_web_page_preview=True,
                     )
                     logger.debug("Task 3 edited progress post in %s", target)
@@ -1036,7 +1050,7 @@ async def _publish_or_edit_progress(state, personal_client=None) -> None:
             sent = await bot_client.send_message(
                 chat_id=target,
                 text=text,
-                parse_mode="html",
+                parse_mode="HTML",
                 disable_web_page_preview=True,
             )
             replacement = {"chat_id": target, "message_id": int(sent.id)}
@@ -1126,7 +1140,7 @@ async def cancel_current_task(bot_client=None) -> dict[str, Any]:
                     chat_id=_as_chat_target(post.get("chat_id")),
                     message_id=int(post["message_id"]),
                     text=cancel_text,
-                    parse_mode="html",
+                    parse_mode="HTML",
                     disable_web_page_preview=True,
                 )
             except Exception as exc:

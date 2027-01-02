@@ -2,9 +2,9 @@
 
 The personal Telegram account handles Rename Bot prompts/buttons/files. The main
 ANIFLIX bot publishes and edits progress messages in already-configured channels.
-No encoding or upload progress is fabricated: percentages are copied from the
-configured Rename Bot's progress messages. CPU/RAM decorations are explicitly
-labelled as simulated display values.
+No encoding or upload progress is fabricated: progress and timing are copied
+from the configured Rename Bot's progress messages. CPU/RAM decorations are
+random display-only values.
 """
 from __future__ import annotations
 
@@ -329,6 +329,61 @@ def parse_progress_payload(text: str) -> dict[str, Any]:
         else ""
     )
 
+    # Read the Rename Bot's own job identifier and timing. These values
+    # are displayed only when they are explicitly present in its message.
+    job_match = re.search(
+        r"(?i)\bRENAME\s*#\s*(\d+)\b|#\s*(\d+)\b",
+        content,
+    )
+    job_id = (
+        job_match.group(1) or job_match.group(2)
+        if job_match
+        else None
+    )
+
+    duration_pattern = (
+        r"(?:(\d+)\s*d\s*)?"
+        r"(?:(\d+)\s*h\s*)?"
+        r"(?:(\d+)\s*m\s*)?"
+        r"(?:(\d+)\s*s)"
+    )
+
+    elapsed = None
+    elapsed_match = re.search(
+        r"(?i)\bElapsed\s*:\s*(" + duration_pattern + r")",
+        content,
+    )
+
+    if elapsed_match:
+        elapsed = elapsed_match.group(1).strip()
+    else:
+        # Common Rename Bot header format: RENAME #4214 ... [3m 35s]
+        header_match = re.search(
+            r"(?im)^.*\bRENAME\s*#\s*\d+\b.*?\[([^\]]+)\]",
+            content,
+        )
+        if header_match:
+            candidate = header_match.group(1).strip()
+            if re.fullmatch(duration_pattern, candidate, flags=re.I):
+                elapsed = candidate
+
+    remaining = None
+    remaining_match = re.search(
+        r"(?i)\b(?:Remaining|Time\s*Left)\s*:\s*(" +
+        duration_pattern + r")",
+        content,
+    )
+
+    if remaining_match:
+        remaining = remaining_match.group(1).strip()
+    else:
+        eta_match = re.search(
+            r"(?i)\bETA\s*[:\-]?\s*(" + duration_pattern + r")",
+            content,
+        )
+        if eta_match:
+            remaining = eta_match.group(1).strip()
+
     return {
         "overall": overall,
         "per_quality": per_quality,
@@ -336,6 +391,9 @@ def parse_progress_payload(text: str) -> dict[str, Any]:
         "done": done,
         "total": total,
         "workload": workload,
+        "job_id": job_id,
+        "elapsed": elapsed,
+        "remaining": remaining,
     }
 
 
@@ -350,8 +408,7 @@ def _simulated_metrics() -> str:
     return (
         f"📊 CPU: {cpu:.1f}% | RAM: "
         f"{used_ram:.1f}/{total_ram:.1f} GB "
-        f"({ram_percent:.1f}%) "
-        f"<i>(simulated display)</i>"
+        f"({ram_percent:.1f}%)"
     )
 
 
@@ -446,11 +503,24 @@ def build_progress_post(state: dict[str, Any]) -> str:
         else ""
     )
 
+    job_id = state.get("progress_job_id")
+    job_label = (
+        f" #{html.escape(str(job_id))}"
+        if job_id is not None
+        else ""
+    )
+
     lines = [
-        (
-            f"⚡ <b>Anime Post Progress</b> "
-            f"⠋ [{_elapsed_label(state.get('started_at'))}]"
-        ),
+        f"⚡ <b>RENAME{job_label}</b>  ⠋",
+    ]
+
+    elapsed = state.get("progress_elapsed")
+    remaining = state.get("progress_remaining")
+
+    if elapsed:
+        lines[0] += f"  [{html.escape(str(elapsed))}]"
+
+    lines.extend([
         "",
         (
             f"▸ <b>{title} {season_label} "
@@ -461,7 +531,20 @@ def build_progress_post(state: dict[str, Any]) -> str:
             f"{int(done)}/{int(total)} Done{workload_part}</b>"
         ),
         "",
-    ]
+    ])
+
+    if elapsed:
+        lines.append(
+            f"⏱️ Elapsed: {html.escape(str(elapsed))}"
+        )
+
+    if remaining:
+        lines.append(
+            f"⏳ Remaining: {html.escape(str(remaining))}"
+        )
+
+    if elapsed or remaining:
+        lines.append("")
 
     labels = {
         "480p": "480ᴘ",
@@ -2253,6 +2336,21 @@ async def _handle_progress_message(
             if payload.get("workload"):
                 latest["progress_workload"] = (
                     payload["workload"]
+                )
+
+            if payload.get("job_id") is not None:
+                latest["progress_job_id"] = (
+                    payload["job_id"]
+                )
+
+            if payload.get("elapsed"):
+                latest["progress_elapsed"] = (
+                    payload["elapsed"]
+                )
+
+            if payload.get("remaining"):
+                latest["progress_remaining"] = (
+                    payload["remaining"]
                 )
 
             await _save_state(latest)
